@@ -358,7 +358,7 @@ class LiveStreamView(HomeAssistantView):
 
 # Seconds without microphone audio that end the talk session on the camera, so
 # the speaker is free for other audio between pushes of the talk button.
-TALK_IDLE_TIMEOUT = 1.5
+TALK_IDLE_TIMEOUT = 1.0
 # Marks the backchannel among the go2rtc producers of a stream.
 TALK_SOURCE_MARKER = "/reolink-talk/"
 # Sample rate of G.711 audio.

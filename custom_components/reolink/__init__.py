@@ -3,6 +3,7 @@
 from collections.abc import Callable
 from datetime import timedelta
 import logging
+from pathlib import Path
 from random import uniform
 from time import time as time_now
 from typing import Any
@@ -15,6 +16,8 @@ from reolink_aio.exceptions import (
     ReolinkError,
 )
 
+from homeassistant.components.frontend import add_extra_js_url
+from homeassistant.components.http import StaticPathConfig
 from homeassistant.const import CONF_PORT, EVENT_HOMEASSISTANT_STOP, Platform
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import (
@@ -79,12 +82,22 @@ FIRMWARE_UPDATE_INTERVAL = timedelta(hours=24)
 
 CONFIG_SCHEMA = cv.empty_config_schema(DOMAIN)
 
+# Lovelace card with live view and push-to-talk, see frontend/.
+CARD_URL = "/reolink_static/reolink-doorbell-card.js"
+CARD_FILE = Path(__file__).parent / "frontend" / "reolink-doorbell-card.js"
+
 
 async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     """Set up Reolink shared code."""
 
     async_setup_services(hass)
     await async_remove_leftover_hls_files(hass)
+    await hass.http.async_register_static_paths(
+        [StaticPathConfig(CARD_URL, str(CARD_FILE), cache_headers=False)]
+    )
+    # The modification time busts the browser cache after an update.
+    mtime = int(await hass.async_add_executor_job(lambda: CARD_FILE.stat().st_mtime))
+    add_extra_js_url(hass, f"{CARD_URL}?v={mtime}")
     return True
 
 

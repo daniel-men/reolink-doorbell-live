@@ -9,6 +9,12 @@ Install through HACS as a custom repository (category: Integration). Rollback: r
 Added in 2026.12.1-doorbell.2 (Phase 3):
 - `camera.<name>_live`: live video of battery cameras, streamed over Baichuan only while it is watched (sub stream). Only for battery, Baichuan-only devices with the live stream in reolink-aio.
 - `media_player.<name>_lautsprecher`: play TTS (`tts.speak`), media sources or audio URLs on the camera speaker (`play_media`). Only when the camera reports talk support.
-- Two-way audio on the live camera: the talk button of the camera view sends the microphone to the camera speaker. The live camera serves a small RTSP backchannel on the loopback interface (a sendonly G.711 track, like the ONVIF backchannel of a doorbell, with the stream secret in the path) and adds it to its go2rtc stream; go2rtc does not accept exec sources over its API, and the go2rtc of Home Assistant has no ISAPI module. go2rtc forwards the browser's G.711 audio as RTP, and the integration decodes it to 16 bit PCM and plays it over Baichuan talk. A talk session starts when audio arrives and ends after 1.5 s of silence. Needs the Labs preview "Two-way audio" (Settings > System > Labs), WebRTC, Home Assistant's built-in go2rtc, and Home Assistant opened over HTTPS, because browsers only allow the microphone on secure pages.
+- Two-way audio on the live camera: the talk button of the camera view sends the microphone to the camera speaker. The live camera serves a small RTSP backchannel on the loopback interface (a sendonly G.711 track, like the ONVIF backchannel of a doorbell, with the stream secret in the path) and adds it to its go2rtc stream; go2rtc does not accept exec sources over its API, and the go2rtc of Home Assistant has no ISAPI module. go2rtc forwards the browser's G.711 audio as RTP, and the integration decodes it to 16 bit PCM and plays it over Baichuan talk. A talk session starts when audio arrives and ends after 1 s of silence. Needs the Labs preview "Two-way audio" (Settings > System > Labs), WebRTC, Home Assistant's built-in go2rtc, and Home Assistant opened over HTTPS, because browsers only allow the microphone on secure pages.
+- Push-to-talk card: the integration loads `custom:reolink-doorbell-card` into the frontend (no resource to add). It shows the live view with sound and a "hold to talk" button; the microphone is only sent while the button is held, and the doorbell sound is muted meanwhile to avoid echo. Same requirements as above (HTTPS for the microphone).
+
+  ```yaml
+  type: custom:reolink-doorbell-card
+  entity: camera.front_door_live
+  ```
 
 Not yet included: the 'main stream' option for the live camera.
