@@ -1,0 +1,5 @@
+{
+  "name": "Reolink (doorbell live build)",
+  "homeassistant": "2026.12.1",
+  "render_readme": true
+}
