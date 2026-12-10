@@ -1,6 +1,10 @@
 {
   "domain": "reolink",
   "name": "Reolink",
+  "after_dependencies": [
+    "go2rtc",
+    "media_source"
+  ],
   "categories": [
     "security_safety.cameras",
     "security_safety.doorbells_intercoms"
@@ -31,6 +35,7 @@
   "documentation": "https://www.home-assistant.io/integrations/reolink",
   "integration_type": "hub",
   "iot_class": "local_push",
+  "issue_tracker": "https://github.com/daniel-men/reolink-doorbell-live/issues",
   "loggers": [
     "reolink_aio"
   ],
@@ -38,6 +43,5 @@
   "requirements": [
     "reolink-aio @ git+https://github.com/daniel-men/reolink_aio@4644373a4924943548dec14908373b5333eb243f"
   ],
-  "version": "2026.12.1-doorbell.6",
-  "issue_tracker": "https://github.com/daniel-men/reolink-doorbell-live/issues"
+  "version": "2026.12.1-doorbell.7"
 }

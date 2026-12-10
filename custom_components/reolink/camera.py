@@ -15,6 +15,7 @@ from homeassistant.components.camera import (
     CameraEntityDescription,
     CameraEntityFeature,
 )
+from homeassistant.components.camera.webrtc import WebRTCSendMessage
 from homeassistant.components.ffmpeg import get_ffmpeg_manager
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
@@ -22,7 +23,14 @@ from homeassistant.helpers.network import NoURLAvailableError, get_url
 from homeassistant.util import dt as dt_util
 
 from .entity import ReolinkChannelCoordinatorEntity, ReolinkChannelEntityDescription
-from .live import LiveStreamView, get_live_broadcasts, get_live_cameras
+from .live import (
+    TALK_PATH_MARKER,
+    LiveStreamView,
+    LiveTalkView,
+    get_live_broadcasts,
+    get_live_cameras,
+    talk_backchannel_source,
+)
 from .util import ReolinkConfigEntry, ReolinkData, raise_translated_error
 
 # Default stream of the live camera. The sub stream keeps the battery use low.
@@ -255,6 +263,15 @@ class ReolinkLiveCamera(ReolinkChannelCoordinatorEntity, Camera):
         # new after every restart.
         self.stream_secret = secrets.token_urlsafe(32)
         self._last_image: bytes | None = None
+        # Talk from the frontend goes through a go2rtc exec backchannel that
+        # this entity adds to its go2rtc stream, see _async_add_talk_backchannel.
+        self._attr_camera_entity_capabilities = CameraEntityCapabilities(
+            two_way_audio=self._host.api.supported(channel, "talk")
+        )
+        # Camera takes an overridden async_handle_async_webrtc_offer for native
+        # WebRTC and then skips the go2rtc provider. The override below only
+        # prepares the go2rtc stream and hands the offer to the provider.
+        self._supports_native_async_webrtc = False
 
     async def async_added_to_hass(self) -> None:
         """Register the camera so the stream view can check its access token."""
@@ -266,20 +283,94 @@ class ReolinkLiveCamera(ReolinkChannelCoordinatorEntity, Camera):
         get_live_cameras(self.hass).pop((self.coordinator.config_entry.entry_id, self._channel), None)
         await super().async_will_remove_from_hass()
 
-    @override
-    async def stream_source(self) -> str | None:
-        """Return the local URL of the live stream, authenticated by the stream secret."""
+    def _local_url(self, path: str) -> str | None:
+        """Return a local URL of a view, authenticated by the stream secret."""
         try:
             base_url = get_url(self.hass, allow_external=False, allow_cloud=False)
         except NoURLAvailableError:
-            _LOGGER.debug("No local URL to stream the live video of channel %s", self._channel)
+            _LOGGER.debug("No local URL for the live camera of channel %s", self._channel)
             return None
-        path = LiveStreamView.url.format(
-            config_entry_id=self.coordinator.config_entry.entry_id,
-            channel=self._channel,
-            stream=LIVE_STREAM,
-        )
         return f"{base_url}{path}?token={self.stream_secret}"
+
+    @override
+    async def stream_source(self) -> str | None:
+        """Return the local URL of the live stream, authenticated by the stream secret."""
+        return self._local_url(
+            LiveStreamView.url.format(
+                config_entry_id=self.coordinator.config_entry.entry_id,
+                channel=self._channel,
+                stream=LIVE_STREAM,
+            )
+        )
+
+    def talk_source(self) -> str | None:
+        """Return the go2rtc backchannel source that plays talk on the speaker."""
+        url = self._local_url(
+            LiveTalkView.url.format(
+                config_entry_id=self.coordinator.config_entry.entry_id,
+                channel=self._channel,
+            )
+        )
+        if url is None:
+            return None
+        sample_rate = self._host.api.baichuan.talk_sample_rate(self._channel) or 16000
+        return talk_backchannel_source(
+            get_ffmpeg_manager(self.hass).binary, url, sample_rate
+        )
+
+    @override
+    async def async_handle_async_webrtc_offer(
+        self, offer_sdp: str, session_id: str, send_message: WebRTCSendMessage
+    ) -> None:
+        """Add the talk backchannel to the go2rtc stream before the offer is handled."""
+        if self.camera_entity_capabilities.two_way_audio:
+            try:
+                await self._async_add_talk_backchannel()
+            except Exception:
+                # Video must keep working when talk cannot be set up.
+                _LOGGER.exception("Could not set up talk for channel %s", self._channel)
+        await super().async_handle_async_webrtc_offer(offer_sdp, session_id, send_message)
+
+    async def _async_add_talk_backchannel(self) -> None:
+        """Make sure the go2rtc stream of this camera has the talk backchannel.
+
+        The go2rtc provider of Home Assistant only knows a single stream source
+        per camera. It keeps a stream that already holds that source, so the
+        stream is set up here with the talk backchannel as an extra producer,
+        and the provider leaves it alone afterwards.
+        """
+        provider = self._webrtc_provider
+        rest_client = getattr(provider, "_rest_client", None)
+        if rest_client is None:
+            return
+        # Imported here: the go2rtc integration is only needed for talk.
+        from homeassistant.components.go2rtc.util import (  # noqa: PLC0415
+            get_camera_identifier,
+        )
+
+        if (stream_source := await self.stream_source()) is None:
+            return
+        if (talk_source := self.talk_source()) is None:
+            return
+
+        identifier = get_camera_identifier(self)
+        streams = await rest_client.streams.list()
+        if (stream := streams.get(identifier)) is not None:
+            urls = [producer.url for producer in stream.producers]
+            if stream_source in urls and any(
+                TALK_PATH_MARKER in url for url in urls if url
+            ):
+                return
+        await rest_client.streams.add(
+            identifier,
+            [
+                stream_source,
+                # The audio transcoding producer the provider adds as well
+                f"ffmpeg:{identifier}#audio=opus#query=log_level=debug",
+                talk_source,
+            ],
+        )
+        _LOGGER.debug("Added the talk backchannel for channel %s to go2rtc", self._channel)
 
     @raise_translated_error
     @override

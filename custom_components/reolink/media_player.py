@@ -7,6 +7,7 @@ from typing import Any, override
 
 from reolink_aio.exceptions import ReolinkError
 
+from homeassistant.components import media_source
 from homeassistant.components.ffmpeg import get_ffmpeg_manager
 from homeassistant.components.media_player import (
     MediaPlayerEntity,
@@ -70,9 +71,16 @@ class ReolinkSpeaker(ReolinkChannelCoordinatorEntity, MediaPlayerEntity):
     async def async_play_media(
         self, media_type: MediaType | str, media_id: str, **kwargs: Any
     ) -> None:
-        """Play an audio url or local file on the camera speaker."""
+        """Play an audio url, local file or media source (e.g. TTS) on the speaker."""
+        if media_source.is_media_source_id(media_id):
+            # tts.speak and the media browser pass media-source:// ids, which
+            # ffmpeg cannot open. Resolve them to a URL first.
+            play_item = await media_source.async_resolve_media(
+                self.hass, media_id, self.entity_id
+            )
+            media_id = play_item.url
         source = async_process_play_media_url(
-            self.hass, media_id, allow_relative_url=True
+            self.hass, media_id, allow_relative_url=False
         )
         self._attr_state = MediaPlayerState.PLAYING
         self.async_write_ha_state()

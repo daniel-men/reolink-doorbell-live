@@ -8,6 +8,7 @@ Install through HACS as a custom repository (category: Integration). Rollback: r
 
 Added in 2026.12.1-doorbell.2 (Phase 3):
 - `camera.<name>_live`: live video of battery cameras, streamed over Baichuan only while it is watched (sub stream). Only for battery, Baichuan-only devices with the live stream in reolink-aio.
-- `media_player.<name>_lautsprecher`: play TTS or audio URLs on the camera speaker (`play_media`). Only when the camera reports talk support.
+- `media_player.<name>_lautsprecher`: play TTS (`tts.speak`), media sources or audio URLs on the camera speaker (`play_media`). Only when the camera reports talk support.
+- Two-way audio on the live camera: the talk button of the camera view sends the microphone to the camera speaker. The live camera adds a go2rtc exec backchannel to its stream: go2rtc writes the browser's A-law audio to ffmpeg, which posts 16 bit PCM to `/api/reolink/talk/<entry>/<channel>` (authenticated by the stream secret), and the integration plays it over Baichuan talk. A talk session starts when audio arrives and ends after 1.5 s of silence. Needs the Labs preview "Two-way audio" (Settings > System > Labs), WebRTC, and Home Assistant opened over HTTPS, because browsers only allow the microphone on secure pages.
 
-Not yet included: the 'main stream' option for the live camera, automation changes, and push-to-talk from the phone (research only).
+Not yet included: the 'main stream' option for the live camera.

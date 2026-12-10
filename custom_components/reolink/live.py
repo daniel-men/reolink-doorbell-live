@@ -56,6 +56,18 @@ def get_live_broadcasts(hass: HomeAssistant) -> dict[tuple[str, int, str], LiveB
     return hass.data.setdefault(LIVE_BROADCASTS_KEY, {})
 
 
+def valid_stream_token(
+    hass: HomeAssistant, config_entry_id: str, channel: int, token: str
+) -> bool:
+    """Return True if the token is the stream secret of the live camera."""
+    camera: ReolinkLiveCamera | None = get_live_cameras(hass).get(
+        (config_entry_id, channel)
+    )
+    if camera is None or not token.isascii():
+        return False
+    return secrets.compare_digest(camera.stream_secret, token)
+
+
 async def remux_mpegts(
     chunks: AsyncGenerator[bytes], ffmpeg: str
 ) -> AsyncGenerator[bytes]:
@@ -258,15 +270,6 @@ class LiveStreamView(HomeAssistantView):
         """Initialize the live stream view."""
         self.hass = hass
 
-    def _valid_token(self, config_entry_id: str, channel: int, token: str) -> bool:
-        """Return True if the token is the stream secret of the live camera."""
-        camera: ReolinkLiveCamera | None = get_live_cameras(self.hass).get(
-            (config_entry_id, channel)
-        )
-        if camera is None or not token.isascii():
-            return False
-        return secrets.compare_digest(camera.stream_secret, token)
-
     def _broadcast(self, config_entry_id: str, channel: int, stream: str) -> LiveBroadcast:
         broadcasts = get_live_broadcasts(self.hass)
         key = (config_entry_id, channel, stream)
@@ -296,7 +299,9 @@ class LiveStreamView(HomeAssistantView):
             raise web.HTTPBadRequest(text=f"invalid channel {channel}") from err
         if stream not in LIVE_STREAMS:
             raise web.HTTPBadRequest(text=f"invalid stream {stream}")
-        if not self._valid_token(config_entry_id, ch, request.query.get("token", "")):
+        if not valid_stream_token(
+            self.hass, config_entry_id, ch, request.query.get("token", "")
+        ):
             raise web.HTTPUnauthorized
 
         try:
@@ -339,3 +344,127 @@ class LiveStreamView(HomeAssistantView):
             return response
         finally:
             broadcast.remove_viewer(queue)
+
+
+# Two-way audio. The browser sends microphone audio over WebRTC to go2rtc, a
+# go2rtc exec backchannel runs ffmpeg to convert it, and ffmpeg posts the PCM to
+# the talk view, which plays it on the camera speaker.
+
+# Codec the backchannel asks the browser for. Every browser can send it, and
+# go2rtc writes it to the exec backchannel unchanged.
+TALK_BACKCHANNEL_AUDIO = "alaw/8000"
+# Seconds without microphone audio that end the talk session on the camera, so
+# the speaker is free for other audio between pushes of the talk button.
+TALK_IDLE_TIMEOUT = 1.5
+# Marks the backchannel among the go2rtc producers of a stream.
+TALK_PATH_MARKER = "/api/reolink/talk/"
+
+
+def talk_backchannel_source(ffmpeg: str, url: str, sample_rate: int) -> str:
+    """Return the go2rtc exec backchannel source that posts PCM to the talk view."""
+    command = (
+        f"{ffmpeg} -hide_banner -loglevel error -fflags nobuffer"
+        " -probesize 32 -analyzeduration 0"
+        " -f alaw -ar 8000 -ac 1 -i pipe:0"
+        f" -ac 1 -ar {sample_rate} -f s16le -flush_packets 1"
+        f" -method POST {url}"
+    )
+    return f"exec:{command}#backchannel=1#format=pcm#audio={TALK_BACKCHANNEL_AUDIO}"
+
+
+class TalkRelay:
+    """Play a stream of PCM audio on the camera speaker.
+
+    A talk session is started when audio arrives and stopped after a pause, so
+    the backchannel may stay connected while nobody talks.
+    """
+
+    def __init__(self, api: Any, channel: int) -> None:
+        """Initialize the relay for a Baichuan api and channel."""
+        self._api = api
+        self._channel = channel
+        self.talking = False
+        self._busy_logged = False
+
+    async def feed(self, pcm: bytes) -> None:
+        """Send PCM to the speaker, starting a talk session if needed."""
+        if not self.talking:
+            try:
+                await self._api.start_talk(self._channel)
+            except ReolinkError as err:
+                # The speaker is in use, e.g. by the door speaker entity.
+                # Drop the audio until it is free again.
+                if not self._busy_logged:
+                    _LOGGER.debug("Cannot talk on channel %s: %s", self._channel, err)
+                    self._busy_logged = True
+                return
+            self.talking = True
+            self._busy_logged = False
+        try:
+            await self._api.send_talk_audio(self._channel, pcm)
+        except ReolinkError as err:
+            _LOGGER.debug("Talk audio to channel %s failed: %s", self._channel, err)
+            await self.stop(wait=False)
+
+    async def stop(self, wait: bool = True) -> None:
+        """End the talk session, playing out buffered audio first if wait."""
+        if not self.talking:
+            return
+        self.talking = False
+        try:
+            await self._api.stop_talk(self._channel, wait=wait)
+        except ReolinkError as err:
+            _LOGGER.debug("Stopping talk on channel %s failed: %s", self._channel, err)
+
+
+class LiveTalkView(HomeAssistantView):
+    """Receive microphone audio for the camera speaker.
+
+    go2rtc posts 16 bit mono PCM at the talk sample rate as a chunked request
+    body for as long as the WebRTC viewer is connected. Like the live stream,
+    the view is authenticated by the stream secret of the live camera.
+    """
+
+    requires_auth = False
+    url = "/api/reolink/talk/{config_entry_id}/{channel}"
+    name = "api:reolink_talk"
+
+    def __init__(self, hass: HomeAssistant) -> None:
+        """Initialize the talk view."""
+        self.hass = hass
+
+    async def post(
+        self, request: web.Request, config_entry_id: str, channel: str
+    ) -> web.Response:
+        """Play the posted audio on the camera speaker."""
+        try:
+            ch = int(channel)
+        except ValueError as err:
+            raise web.HTTPBadRequest(text=f"invalid channel {channel}") from err
+        if not valid_stream_token(
+            self.hass, config_entry_id, ch, request.query.get("token", "")
+        ):
+            raise web.HTTPUnauthorized
+        try:
+            host = get_host(self.hass, config_entry_id)
+        except Unresolvable as err:
+            raise web.HTTPNotFound from err
+
+        relay = TalkRelay(host.api.baichuan, ch)
+        _LOGGER.debug("Talk backchannel of channel %s connected", ch)
+        try:
+            while True:
+                try:
+                    async with asyncio.timeout(TALK_IDLE_TIMEOUT):
+                        pcm = await request.content.readany()
+                except TimeoutError:
+                    await relay.stop()
+                    continue
+                if not pcm:
+                    break
+                await relay.feed(pcm)
+        finally:
+            # The viewer left or ended the talk: play out what was said.
+            await relay.stop()
+            _LOGGER.debug("Talk backchannel of channel %s closed", ch)
+        return web.Response(status=HTTPStatus.NO_CONTENT)
