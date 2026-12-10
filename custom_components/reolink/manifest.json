@@ -38,6 +38,6 @@
   "requirements": [
     "reolink-aio @ git+https://github.com/daniel-men/reolink_aio@b579bcf00c6ca815c162720b3f59abc7e96696dc"
   ],
-  "version": "2026.12.1-doorbell.1",
+  "version": "2026.12.1-doorbell.2",
   "issue_tracker": "https://github.com/daniel-men/reolink-doorbell-live/issues"
 }

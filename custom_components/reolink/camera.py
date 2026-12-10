@@ -17,10 +17,16 @@ from homeassistant.components.camera import (
 from homeassistant.components.ffmpeg import get_ffmpeg_manager
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
+from homeassistant.helpers.network import NoURLAvailableError, get_url
 from homeassistant.util import dt as dt_util
 
 from .entity import ReolinkChannelCoordinatorEntity, ReolinkChannelEntityDescription
+from .live import LiveStreamView, get_live_cameras
 from .util import ReolinkConfigEntry, ReolinkData, raise_translated_error
+
+# Default stream of the live camera. The sub stream keeps the battery use low.
+LIVE_STREAM = "sub"
+LIVE_ENTITY_DESCRIPTION = ReolinkChannelEntityDescription(key="live")
 
 _LOGGER = logging.getLogger(__name__)
 PARALLEL_UPDATES = 0
@@ -145,6 +151,17 @@ async def async_setup_entry(
 
             entities.append(ReolinkCamera(reolink_data, channel, entity_description))
 
+    api = reolink_data.host.api
+    # Battery cameras without RTSP only get live video through Baichuan, and only
+    # while someone watches. The library must offer the live stream for it.
+    if (
+        api.is_battery
+        and api.baichuan_only
+        and hasattr(api.baichuan, "stream_live_mp4")
+    ):
+        for channel in api.stream_channels:
+            entities.append(ReolinkLiveCamera(reolink_data, channel))
+
     async_add_entities(entities)
 
 
@@ -214,3 +231,54 @@ class ReolinkCamera(ReolinkChannelCoordinatorEntity, Camera):
             self.entity_description.stream,
             get_ffmpeg_manager(self.hass).binary,
         )
+
+
+class ReolinkLiveCamera(ReolinkChannelCoordinatorEntity, Camera):
+    """Live camera of a battery camera, streamed over Baichuan while it is watched.
+
+    The stream is only requested when Home Assistant opens it, so the doorbell
+    sleeps between views. Closing the stream stops the Baichuan preview.
+    """
+
+    entity_description: ReolinkChannelEntityDescription
+
+    def __init__(self, reolink_data: ReolinkData, channel: int) -> None:
+        """Initialize the live camera."""
+        self.entity_description = LIVE_ENTITY_DESCRIPTION
+        ReolinkChannelCoordinatorEntity.__init__(self, reolink_data, channel)
+        Camera.__init__(self)
+        self._attr_name = "Live"
+        self._attr_supported_features = CameraEntityFeature.STREAM
+
+    async def async_added_to_hass(self) -> None:
+        """Register the camera so the stream view can check its access token."""
+        await super().async_added_to_hass()
+        get_live_cameras(self.hass)[(self.coordinator.config_entry.entry_id, self._channel)] = self
+
+    async def async_will_remove_from_hass(self) -> None:
+        """Unregister the camera."""
+        get_live_cameras(self.hass).pop((self.coordinator.config_entry.entry_id, self._channel), None)
+        await super().async_will_remove_from_hass()
+
+    @override
+    async def stream_source(self) -> str | None:
+        """Return the local URL of the live stream, authenticated by the access token."""
+        try:
+            base_url = get_url(self.hass, allow_external=False, allow_cloud=False)
+        except NoURLAvailableError:
+            _LOGGER.debug("No local URL to stream the live video of channel %s", self._channel)
+            return None
+        path = LiveStreamView.url.format(
+            config_entry_id=self.coordinator.config_entry.entry_id,
+            channel=self._channel,
+            stream=LIVE_STREAM,
+        )
+        return f"{base_url}{path}?token={self.access_tokens[-1]}"
+
+    @raise_translated_error
+    @override
+    async def async_camera_image(
+        self, width: int | None = None, height: int | None = None
+    ) -> bytes | None:
+        """Return a still image of the live stream."""
+        return await self._host.api.get_snapshot(self._channel, LIVE_STREAM)

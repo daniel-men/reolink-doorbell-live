@@ -54,6 +54,7 @@ from .exceptions import (
 )
 from .hls import async_remove_leftover_hls_files
 from .host import ReolinkHost
+from .live import LiveStreamView
 from .services import async_setup_services
 from .util import ReolinkConfigEntry, ReolinkData, get_device_uid_and_ch, get_store
 from .views import PlaybackProxyView, ThumbnailView
@@ -65,6 +66,7 @@ PLATFORMS = [
     Platform.BUTTON,
     Platform.CAMERA,
     Platform.LIGHT,
+    Platform.MEDIA_PLAYER,
     Platform.NUMBER,
     Platform.SELECT,
     Platform.SENSOR,
@@ -267,6 +269,7 @@ async def async_setup_entry(
 
     hass.http.register_view(PlaybackProxyView(hass))
     hass.http.register_view(ThumbnailView(hass))
+    hass.http.register_view(LiveStreamView(hass))
 
     await register_callbacks(host, device_coordinator, hass)
 
