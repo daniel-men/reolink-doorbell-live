@@ -36,8 +36,8 @@
   ],
   "quality_scale": "platinum",
   "requirements": [
-    "reolink-aio @ git+https://github.com/daniel-men/reolink_aio@b579bcf00c6ca815c162720b3f59abc7e96696dc"
+    "reolink-aio @ git+https://github.com/daniel-men/reolink_aio@4644373a4924943548dec14908373b5333eb243f"
   ],
-  "version": "2026.12.1-doorbell.5",
+  "version": "2026.12.1-doorbell.6",
   "issue_tracker": "https://github.com/daniel-men/reolink-doorbell-live/issues"
 }
