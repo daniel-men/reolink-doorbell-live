@@ -24,12 +24,12 @@ from homeassistant.util import dt as dt_util
 
 from .entity import ReolinkChannelCoordinatorEntity, ReolinkChannelEntityDescription
 from .live import (
-    TALK_PATH_MARKER,
+    TALK_SOURCE_MARKER,
     LiveStreamView,
-    LiveTalkView,
+    TalkRelay,
+    TalkRtspServer,
     get_live_broadcasts,
     get_live_cameras,
-    talk_backchannel_source,
 )
 from .util import ReolinkConfigEntry, ReolinkData, raise_translated_error
 
@@ -263,8 +263,14 @@ class ReolinkLiveCamera(ReolinkChannelCoordinatorEntity, Camera):
         # new after every restart.
         self.stream_secret = secrets.token_urlsafe(32)
         self._last_image: bytes | None = None
-        # Talk from the frontend goes through a go2rtc exec backchannel that
-        # this entity adds to its go2rtc stream, see _async_add_talk_backchannel.
+        # Talk from the frontend goes through an RTSP backchannel that this
+        # entity serves and adds to its go2rtc stream, see
+        # _async_add_talk_backchannel.
+        self._talk_server = TalkRtspServer(
+            TalkRelay(self._host.api.baichuan, channel),
+            lambda path: path.rstrip("/") == f"{TALK_SOURCE_MARKER}{self.stream_secret}",
+            lambda: self._host.api.baichuan.talk_sample_rate(channel) or 16000,
+        )
         self._attr_camera_entity_capabilities = CameraEntityCapabilities(
             two_way_audio=self._host.api.supported(channel, "talk")
         )
@@ -281,6 +287,7 @@ class ReolinkLiveCamera(ReolinkChannelCoordinatorEntity, Camera):
     async def async_will_remove_from_hass(self) -> None:
         """Unregister the camera."""
         get_live_cameras(self.hass).pop((self.coordinator.config_entry.entry_id, self._channel), None)
+        await self._talk_server.stop()
         await super().async_will_remove_from_hass()
 
     def _local_url(self, path: str) -> str | None:
@@ -303,20 +310,10 @@ class ReolinkLiveCamera(ReolinkChannelCoordinatorEntity, Camera):
             )
         )
 
-    def talk_source(self) -> str | None:
-        """Return the go2rtc backchannel source that plays talk on the speaker."""
-        url = self._local_url(
-            LiveTalkView.url.format(
-                config_entry_id=self.coordinator.config_entry.entry_id,
-                channel=self._channel,
-            )
-        )
-        if url is None:
-            return None
-        sample_rate = self._host.api.baichuan.talk_sample_rate(self._channel) or 16000
-        return talk_backchannel_source(
-            get_ffmpeg_manager(self.hass).binary, url, sample_rate
-        )
+    async def talk_source(self) -> str | None:
+        """Return the go2rtc RTSP backchannel source that plays talk on the speaker."""
+        await self._talk_server.start()
+        return self._talk_server.url(self.stream_secret)
 
     @override
     async def async_handle_async_webrtc_offer(
@@ -350,7 +347,7 @@ class ReolinkLiveCamera(ReolinkChannelCoordinatorEntity, Camera):
 
         if (stream_source := await self.stream_source()) is None:
             return
-        if (talk_source := self.talk_source()) is None:
+        if (talk_source := await self.talk_source()) is None:
             return
 
         identifier = get_camera_identifier(self)
@@ -358,7 +355,7 @@ class ReolinkLiveCamera(ReolinkChannelCoordinatorEntity, Camera):
         if (stream := streams.get(identifier)) is not None:
             urls = [producer.url for producer in stream.producers]
             if stream_source in urls and any(
-                TALK_PATH_MARKER in url for url in urls if url
+                url == talk_source for url in urls if url
             ):
                 return
         await rest_client.streams.add(

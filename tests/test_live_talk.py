@@ -1,30 +1,27 @@
-"""Tests for two-way audio: the talk view, the relay and the go2rtc backchannel.
+"""Tests for two-way audio: the relay, the RTSP backchannel and the go2rtc stream.
 
-The end-to-end test runs the backchannel's ffmpeg command, as go2rtc would, with
-the real ffmpeg from imageio-ffmpeg and posts to the talk view on a local server.
+The RTSP tests talk to the backchannel the way go2rtc 1.10 does (DESCRIBE with
+the backchannel header, SETUP with interleaved TCP, PLAY, then RTP frames in the
+RTSP connection), with real G.711 audio made by ffmpeg from imageio-ffmpeg.
 """
 
 from __future__ import annotations
 
 import asyncio
 import math
-import shlex
 import struct
 import subprocess
 from types import SimpleNamespace
 from typing import Any
 
-from aiohttp import ClientSession, web
-from aiohttp.test_utils import TestServer
 import imageio_ffmpeg
 from reolink_aio.exceptions import ReolinkError
 import pytest
 
 from custom_components.reolink import live
-from custom_components.reolink.live import LiveTalkView, TalkRelay
+from custom_components.reolink.live import TalkRelay, TalkRtspServer
 
-ENTRY_ID = "01TESTENTRY"
-TOKEN = "abc123"
+SECRET = "abc123"
 SAMPLE_RATE = 16000
 
 
@@ -53,78 +50,7 @@ class FakeTalkApi:
         self.stops.append(wait)
 
 
-def _hass(api: FakeTalkApi, monkeypatch: pytest.MonkeyPatch) -> Any:
-    hass = SimpleNamespace(data={})
-    live.get_live_cameras(hass)[(ENTRY_ID, 0)] = SimpleNamespace(stream_secret=TOKEN)
-    host = SimpleNamespace(api=SimpleNamespace(baichuan=api))
-    monkeypatch.setattr(live, "get_host", lambda hass, entry_id: host)
-    return hass
-
-
-async def _serve(view: LiveTalkView) -> TestServer:
-    async def handler(request: web.Request) -> web.StreamResponse:
-        return await view.post(
-            request, request.match_info["config_entry_id"], request.match_info["channel"]
-        )
-
-    app = web.Application()
-    app.router.add_post(LiveTalkView.url, handler)
-    server = TestServer(app)
-    await server.start_server()
-    return server
-
-
-def _url(server: TestServer, token: str = TOKEN) -> str:
-    path = LiveTalkView.url.format(config_entry_id=ENTRY_ID, channel=0)
-    return str(server.make_url(f"{path}?token={token}"))
-
-
-def test_rejects_wrong_token(monkeypatch: pytest.MonkeyPatch) -> None:
-    api = FakeTalkApi()
-    view = LiveTalkView(_hass(api, monkeypatch))
-
-    async def run() -> int:
-        server = await _serve(view)
-        try:
-            async with ClientSession() as session:
-                resp = await session.post(_url(server, "wrong"), data=b"\0" * 100)
-                return resp.status
-        finally:
-            await server.close()
-
-    assert asyncio.run(run()) == 401
-    assert api.sessions == []
-
-
-def test_relay_talks_while_audio_arrives_and_stops_after_pause(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(live, "TALK_IDLE_TIMEOUT", 0.2)
-    api = FakeTalkApi()
-    view = LiveTalkView(_hass(api, monkeypatch))
-    active_during_pause: list[bool] = []
-
-    async def body():
-        yield b"\1" * 640
-        yield b"\2" * 640
-        await asyncio.sleep(0.5)  # a pause ends the first talk session
-        active_during_pause.append(api.active)
-        yield b"\3" * 640
-
-    async def run() -> int:
-        server = await _serve(view)
-        try:
-            async with ClientSession() as session:
-                resp = await session.post(_url(server), data=body())
-                return resp.status
-        finally:
-            await server.close()
-
-    assert asyncio.run(run()) == 204
-    assert active_during_pause == [False]
-    assert [bytes(s) for s in api.sessions] == [b"\1" * 640 + b"\2" * 640, b"\3" * 640]
-    assert not api.active
-    assert api.stops == [True, True]
+# --- relay -------------------------------------------------------------------
 
 
 def test_busy_speaker_drops_audio() -> None:
@@ -154,66 +80,212 @@ def test_send_failure_ends_session_without_waiting() -> None:
     assert api.stops == [False]
 
 
-def test_backchannel_source_format() -> None:
-    source = live.talk_backchannel_source("ffmpeg", "http://127.0.0.1:8123/x?token=t", 16000)
-    assert source.startswith("exec:ffmpeg ")
-    assert source.endswith("#backchannel=1#format=pcm#audio=alaw/8000")
-    assert "-method POST http://127.0.0.1:8123/x?token=t" in source
-    assert " -ar 16000 -f s16le " in source
+# --- G.711 and RTP -------------------------------------------------------------
 
 
-def _alaw_tone(seconds: float) -> bytes:
-    """A 440 Hz tone as 8 kHz A-law, as the browser sends it."""
-    pcm = b"".join(
-        struct.pack("<h", int(8000 * math.sin(2 * math.pi * 440 * i / 8000)))
-        for i in range(int(8000 * seconds))
-    )
+def _g711(fmt: str, pcm: bytes) -> bytes:
+    """Encode 8 kHz s16le PCM to G.711 with ffmpeg, as a browser would."""
     return subprocess.run(
         [imageio_ffmpeg.get_ffmpeg_exe(), "-loglevel", "error", "-f", "s16le",
-         "-ar", "8000", "-ac", "1", "-i", "pipe:0", "-f", "alaw", "pipe:1"],
+         "-ar", "8000", "-ac", "1", "-i", "pipe:0", "-f", fmt, "pipe:1"],
         input=pcm,
         capture_output=True,
         check=True,
     ).stdout
 
 
-def test_backchannel_ffmpeg_posts_pcm_to_talk_view(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Run the backchannel command like go2rtc: A-law on stdin, PCM to the view."""
+def _tone(seconds: float, amplitude: int = 8000) -> list[int]:
+    return [
+        int(amplitude * math.sin(2 * math.pi * 440 * i / 8000))
+        for i in range(int(8000 * seconds))
+    ]
+
+
+@pytest.mark.parametrize(("fmt", "payload_type"), [("alaw", 8), ("mulaw", 0)])
+def test_g711_decodes_like_ffmpeg(fmt: str, payload_type: int) -> None:
+    samples = _tone(0.1)
+    encoded = _g711(fmt, struct.pack(f"<{len(samples)}h", *samples))
+    decoded = live.g711_to_pcm(encoded, payload_type, 8000)
+    out = struct.unpack(f"<{len(decoded) // 2}h", decoded)
+    assert len(out) == len(samples)
+    # G.711 keeps about 13 bits: the error stays small against the signal.
+    assert max(abs(a - b) for a, b in zip(out, samples, strict=True)) < 300
+
+
+def test_g711_known_values() -> None:
+    assert live.g711_to_pcm(bytes([0xD5, 0x55]), 8, 8000) == struct.pack("<2h", 8, -8)
+    assert live.g711_to_pcm(bytes([0xFF, 0x00]), 0, 8000) == struct.pack("<2h", 0, -32124)
+
+
+def test_g711_resamples_to_talk_rate() -> None:
+    pcm = live.g711_to_pcm(bytes([0xD5]) * 160, 8, 16000)
+    assert len(pcm) == 320 * 2
+
+
+def test_rtp_payload_skips_header_csrc_and_extension() -> None:
+    plain = bytes([0x80, 8]) + b"\0" * 10 + b"audio"
+    assert live.rtp_payload(plain) == (8, b"audio")
+    csrc = bytes([0x81, 0x88]) + b"\0" * 10 + b"\0" * 4 + b"audio"
+    assert live.rtp_payload(csrc) == (8, b"audio")
+    ext = bytes([0x90, 0]) + b"\0" * 10 + b"\xbe\xde\x00\x01" + b"\0" * 4 + b"audio"
+    assert live.rtp_payload(ext) == (0, b"audio")
+    assert live.rtp_payload(b"\x00" * 20) is None
+
+
+# --- RTSP backchannel ----------------------------------------------------------
+
+
+class Go2rtcLikeClient:
+    """Speaks RTSP to the backchannel like the go2rtc 1.10 RTSP client."""
+
+    def __init__(self, url: str) -> None:
+        self.url = url
+        self.cseq = 0
+        self.reader: asyncio.StreamReader
+        self.writer: asyncio.StreamWriter
+
+    async def connect(self, port: int) -> None:
+        self.reader, self.writer = await asyncio.open_connection("127.0.0.1", port)
+
+    async def request(self, method: str, url: str, headers: dict[str, str] | None = None) -> tuple[int, dict[str, str], bytes]:
+        self.cseq += 1
+        lines = [f"{method} {url} RTSP/1.0", f"CSeq: {self.cseq}",
+                 "User-Agent: go2rtc/1.10.0", "Require: www.onvif.org/ver20/backchannel"]
+        lines += [f"{k}: {v}" for k, v in (headers or {}).items()]
+        self.writer.write(("\r\n".join(lines) + "\r\n\r\n").encode())
+        await self.writer.drain()
+        head = (await self.reader.readuntil(b"\r\n\r\n")).decode()
+        status = int(head.split(" ", 2)[1])
+        res = {}
+        for line in head.split("\r\n")[1:]:
+            key, sep, value = line.partition(":")
+            if sep:
+                res[key.strip().lower()] = value.strip()
+        assert res["cseq"] == str(self.cseq)
+        body = await self.reader.readexactly(int(res.get("content-length", "0")))
+        return status, res, body
+
+    async def send_rtp(self, payload_type: int, payload: bytes, seq: int) -> None:
+        rtp = struct.pack("!BBHII", 0x80, payload_type, seq, seq * 160, 1234) + payload
+        self.writer.write(b"$\x00" + struct.pack("!H", len(rtp)) + rtp)
+        await self.writer.drain()
+
+
+def _server(api: FakeTalkApi) -> TalkRtspServer:
+    return TalkRtspServer(
+        TalkRelay(api, 0),
+        lambda path: path.rstrip("/") == f"{live.TALK_SOURCE_MARKER}{SECRET}",
+        lambda: SAMPLE_RATE,
+    )
+
+
+def test_rtsp_backchannel_plays_audio_on_speaker(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(live, "TALK_IDLE_TIMEOUT", 0.3)
     api = FakeTalkApi()
-    view = LiveTalkView(_hass(api, monkeypatch))
-    alaw = _alaw_tone(2.0)
-    ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
+    server = _server(api)
+    samples = _tone(1.0)
+    alaw = _g711("alaw", struct.pack(f"<{len(samples)}h", *samples))
+    seen: dict[str, Any] = {}
 
     async def run() -> None:
-        server = await _serve(view)
-        try:
-            source = live.talk_backchannel_source(ffmpeg, _url(server), SAMPLE_RATE)
-            command = source.removeprefix("exec:").split("#", 1)[0]
-            process = await asyncio.create_subprocess_exec(
-                *shlex.split(command), stdin=asyncio.subprocess.PIPE
-            )
-            assert process.stdin
-            # go2rtc writes the audio packets as they arrive from the browser
-            for i in range(0, len(alaw), 160):
-                process.stdin.write(alaw[i : i + 160])
-                await process.stdin.drain()
-                await asyncio.sleep(0.02)
-            process.stdin.close()
-            assert await asyncio.wait_for(process.wait(), 10) == 0
-        finally:
-            await server.close()
+        await server.start()
+        url = server.url(SECRET)
+        assert url is not None and url.startswith("rtsp://127.0.0.1:")
+        client = Go2rtcLikeClient(url)
+        await client.connect(server.port or 0)
+
+        status, res, body = await client.request("DESCRIBE", url, {"Accept": "application/sdp"})
+        assert status == 200
+        sdp = body.decode()
+        assert "m=audio 0 RTP/AVP 8 0" in sdp and "a=sendonly" in sdp
+        base = res["content-base"]
+
+        status, res, _ = await client.request(
+            "SETUP", base + "trackID=0",
+            {"Transport": "RTP/AVP/TCP;unicast;interleaved=0-1"},
+        )
+        assert status == 200
+        assert "interleaved=0-1" in res["transport"]
+        status, _, _ = await client.request("PLAY", base, {"Session": "1"})
+        assert status == 200
+
+        for seq, i in enumerate(range(0, len(alaw), 160)):
+            await client.send_rtp(8, alaw[i : i + 160], seq)
+            await asyncio.sleep(0.002)
+        await asyncio.sleep(0.05)
+        seen["talking"] = api.active
+
+        # nobody talks for a while: the speaker is freed, the backchannel stays
+        await asyncio.sleep(0.6)
+        seen["after_pause"] = api.active
+        # keepalive in between, as go2rtc sends it every 25 s
+        status, _, _ = await client.request("OPTIONS", url)
+        assert status == 200
+
+        await client.send_rtp(8, alaw[:160], 999)
+        await asyncio.sleep(0.05)
+        seen["talking_again"] = api.active
+
+        client.writer.close()
+        await asyncio.sleep(0.1)
+        await server.stop()
 
     asyncio.run(run())
-    received = b"".join(bytes(s) for s in api.sessions)
-    # 2 s of 16 bit mono at 16 kHz
-    assert abs(len(received) - 2 * 2 * SAMPLE_RATE) < 2 * SAMPLE_RATE // 10
-    samples = struct.unpack(f"<{len(received) // 2}h", received)
-    assert max(samples) > 4000  # the tone came through, not silence
+    assert seen == {"talking": True, "after_pause": False, "talking_again": True}
     assert not api.active
+    first = bytes(api.sessions[0])
+    # 1 s of 8 kHz G.711 becomes 1 s of 16 bit PCM at 16 kHz
+    assert len(first) == 2 * SAMPLE_RATE
+    out = struct.unpack(f"<{len(first) // 2}h", first)
+    assert max(out) > 7000  # the tone came through, not silence
+    assert len(api.sessions) == 2
+
+
+def test_rtsp_backchannel_rejects_wrong_secret() -> None:
+    api = FakeTalkApi()
+    server = _server(api)
+
+    async def run() -> list[int]:
+        await server.start()
+        url = f"rtsp://127.0.0.1:{server.port}{live.TALK_SOURCE_MARKER}wrong"
+        client = Go2rtcLikeClient(url)
+        await client.connect(server.port or 0)
+        codes = [
+            (await client.request("DESCRIBE", url))[0],
+            (await client.request("SETUP", url + "/trackID=0",
+                                  {"Transport": "RTP/AVP/TCP;unicast;interleaved=0-1"}))[0],
+        ]
+        client.writer.close()
+        await server.stop()
+        return codes
+
+    assert asyncio.run(run()) == [404, 404]
+    assert api.sessions == []
+
+
+def test_rtsp_server_only_listens_on_loopback() -> None:
+    server = _server(FakeTalkApi())
+
+    async def run() -> str:
+        await server.start()
+        assert server._server is not None
+        host = server._server.sockets[0].getsockname()[0]
+        await server.stop()
+        return host
+
+    assert asyncio.run(run()) == "127.0.0.1"
+    assert server.url(SECRET) is None
+
+
+# --- go2rtc stream --------------------------------------------------------------
 
 
 class FakeStreams:
-    """Stands in for the go2rtc rest client's streams api."""
+    """Stands in for the go2rtc rest client's streams api.
+
+    Like go2rtc 1.10 it refuses sources with spaces and from insecure
+    producers (exec, echo, expr), which may only come from its config file.
+    """
 
     def __init__(self) -> None:
         self.streams: dict[str, Any] = {}
@@ -223,10 +295,17 @@ class FakeStreams:
         return self.streams
 
     async def add(self, name: str, sources: list[str]) -> None:
+        for source in sources:
+            scheme = source.split(":", 1)[0]
+            if scheme in ("exec", "echo", "expr") or any(c.isspace() for c in source):
+                raise RuntimeError(f"400 Bad Request: {source}")
         self.added.append((name, sources))
         self.streams[name] = SimpleNamespace(
             producers=[SimpleNamespace(url=url) for url in sources]
         )
+
+
+TALK_URL = f"rtsp://127.0.0.1:40000{live.TALK_SOURCE_MARKER}{SECRET}"
 
 
 def _camera_with_go2rtc(monkeypatch: pytest.MonkeyPatch) -> tuple[Any, FakeStreams]:
@@ -251,8 +330,11 @@ def _camera_with_go2rtc(monkeypatch: pytest.MonkeyPatch) -> tuple[Any, FakeStrea
     async def stream_source() -> str:
         return "http://ha/api/reolink/live/E/0/sub?token=t"
 
+    async def talk_source() -> str:
+        return TALK_URL
+
     camera.stream_source = stream_source
-    camera.talk_source = lambda: "exec:ffmpeg -i pipe:0 http://ha/api/reolink/talk/E/0?token=t#backchannel=1"
+    camera.talk_source = talk_source
     return camera, streams
 
 
@@ -263,9 +345,11 @@ def test_talk_backchannel_is_added_once(monkeypatch: pytest.MonkeyPatch) -> None
     assert len(streams.added) == 1
     name, sources = streams.added[0]
     assert name == "reolink_cam_live"
-    assert sources[0] == "http://ha/api/reolink/live/E/0/sub?token=t"
-    assert sources[1] == "ffmpeg:reolink_cam_live#audio=opus#query=log_level=debug"
-    assert "#backchannel=1" in sources[2]
+    assert sources == [
+        "http://ha/api/reolink/live/E/0/sub?token=t",
+        "ffmpeg:reolink_cam_live#audio=opus#query=log_level=debug",
+        TALK_URL,
+    ]
 
 
 def test_talk_backchannel_replaces_stream_without_it(monkeypatch: pytest.MonkeyPatch) -> None:

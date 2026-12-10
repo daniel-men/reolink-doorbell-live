@@ -54,7 +54,7 @@ from .exceptions import (
 )
 from .hls import async_remove_leftover_hls_files
 from .host import ReolinkHost
-from .live import LiveStreamView, LiveTalkView, async_stop_live_broadcasts
+from .live import LiveStreamView, async_stop_live_broadcasts
 from .services import async_setup_services
 from .util import ReolinkConfigEntry, ReolinkData, get_device_uid_and_ch, get_store
 from .views import PlaybackProxyView, ThumbnailView
@@ -270,7 +270,6 @@ async def async_setup_entry(
     hass.http.register_view(PlaybackProxyView(hass))
     hass.http.register_view(ThumbnailView(hass))
     hass.http.register_view(LiveStreamView(hass))
-    hass.http.register_view(LiveTalkView(hass))
 
     await register_callbacks(host, device_coordinator, hass)
 

@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+from array import array
 import asyncio
 from collections.abc import AsyncGenerator, Callable
 from contextlib import aclosing
 from http import HTTPStatus
 import logging
 import secrets
+import sys
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
 
 from aiohttp import web
 from reolink_aio.exceptions import ReolinkError
@@ -346,30 +349,91 @@ class LiveStreamView(HomeAssistantView):
             broadcast.remove_viewer(queue)
 
 
-# Two-way audio. The browser sends microphone audio over WebRTC to go2rtc, a
-# go2rtc exec backchannel runs ffmpeg to convert it, and ffmpeg posts the PCM to
-# the talk view, which plays it on the camera speaker.
+# Two-way audio. The browser sends microphone audio over WebRTC to go2rtc. go2rtc
+# passes it on to an RTSP backchannel, the way it talks to ONVIF doorbells. The
+# backchannel is a small RTSP server of this integration that listens on the
+# loopback interface only, decodes the G.711 audio and plays it on the camera
+# speaker. go2rtc refuses exec sources added at runtime and the go2rtc of Home
+# Assistant has no ISAPI module, so RTSP is the backchannel it accepts.
 
-# Codec the backchannel asks the browser for. Every browser can send it, and
-# go2rtc writes it to the exec backchannel unchanged.
-TALK_BACKCHANNEL_AUDIO = "alaw/8000"
 # Seconds without microphone audio that end the talk session on the camera, so
 # the speaker is free for other audio between pushes of the talk button.
 TALK_IDLE_TIMEOUT = 1.5
 # Marks the backchannel among the go2rtc producers of a stream.
-TALK_PATH_MARKER = "/api/reolink/talk/"
+TALK_SOURCE_MARKER = "/reolink-talk/"
+# Sample rate of G.711 audio.
+G711_RATE = 8000
+# RTP payload types of G.711.
+RTP_PCMU = 0
+RTP_PCMA = 8
 
 
-def talk_backchannel_source(ffmpeg: str, url: str, sample_rate: int) -> str:
-    """Return the go2rtc exec backchannel source that posts PCM to the talk view."""
-    command = (
-        f"{ffmpeg} -hide_banner -loglevel error -fflags nobuffer"
-        " -probesize 32 -analyzeduration 0"
-        " -f alaw -ar 8000 -ac 1 -i pipe:0"
-        f" -ac 1 -ar {sample_rate} -f s16le -flush_packets 1"
-        f" -method POST {url}"
-    )
-    return f"exec:{command}#backchannel=1#format=pcm#audio={TALK_BACKCHANNEL_AUDIO}"
+def _alaw_to_linear(value: int) -> int:
+    """Decode one A-law byte to a 16 bit sample (ITU-T G.711)."""
+    value ^= 0x55
+    segment = (value & 0x70) >> 4
+    sample = (value & 0x0F) << 4
+    if segment == 0:
+        sample += 8
+    else:
+        sample = (sample + 0x108) << (segment - 1)
+    return sample if value & 0x80 else -sample
+
+
+def _ulaw_to_linear(value: int) -> int:
+    """Decode one mu-law byte to a 16 bit sample (ITU-T G.711)."""
+    value = ~value & 0xFF
+    sample = (((value & 0x0F) << 3) + 0x84) << ((value & 0x70) >> 4)
+    return 0x84 - sample if value & 0x80 else sample - 0x84
+
+
+_G711_TABLES = {
+    RTP_PCMA: [_alaw_to_linear(i) for i in range(256)],
+    RTP_PCMU: [_ulaw_to_linear(i) for i in range(256)],
+}
+
+
+def g711_to_pcm(payload: bytes, payload_type: int, rate: int) -> bytes:
+    """Decode G.711 to 16 bit little endian mono PCM at the given rate."""
+    table = _G711_TABLES[payload_type]
+    samples = [table[b] for b in payload]
+    if rate != G711_RATE and samples:
+        # Linear interpolation is plenty for speech.
+        count = len(samples) * rate // G711_RATE
+        last = len(samples) - 1
+        resampled = []
+        for n in range(count):
+            pos = n * G711_RATE / rate
+            i = int(pos)
+            frac = pos - i
+            nxt = samples[i + 1] if i < last else samples[i]
+            resampled.append(int(samples[i] + (nxt - samples[i]) * frac))
+        samples = resampled
+    return array("h", samples).tobytes() if sys.byteorder == "little" else _swap(samples)
+
+
+def _swap(samples: list[int]) -> bytes:
+    """Return samples as little endian on a big endian machine."""
+    pcm = array("h", samples)
+    pcm.byteswap()
+    return pcm.tobytes()
+
+
+def rtp_payload(packet: bytes) -> tuple[int, bytes] | None:
+    """Return the payload type and payload of an RTP packet."""
+    if len(packet) < 12 or packet[0] >> 6 != 2:
+        return None
+    offset = 12 + 4 * (packet[0] & 0x0F)
+    if packet[0] & 0x10:  # header extension
+        if len(packet) < offset + 4:
+            return None
+        offset += 4 + 4 * int.from_bytes(packet[offset + 2 : offset + 4])
+    end = len(packet)
+    if packet[0] & 0x20 and end > offset:  # padding
+        end -= packet[-1]
+    if end < offset:
+        return None
+    return packet[1] & 0x7F, packet[offset:end]
 
 
 class TalkRelay:
@@ -417,54 +481,149 @@ class TalkRelay:
             _LOGGER.debug("Stopping talk on channel %s failed: %s", self._channel, err)
 
 
-class LiveTalkView(HomeAssistantView):
-    """Receive microphone audio for the camera speaker.
+class TalkRtspServer:
+    """RTSP backchannel for go2rtc that plays the received audio on the speaker.
 
-    go2rtc posts 16 bit mono PCM at the talk sample rate as a chunked request
-    body for as long as the WebRTC viewer is connected. Like the live stream,
-    the view is authenticated by the stream secret of the live camera.
+    It announces one audio track that go2rtc sends to (a=sendonly), like the
+    ONVIF backchannel of a doorbell, takes RTP interleaved in the RTSP
+    connection and hands the decoded audio to a TalkRelay. It listens on the
+    loopback interface, and the path holds a secret, so only go2rtc of this
+    Home Assistant can use it.
     """
 
-    requires_auth = False
-    url = "/api/reolink/talk/{config_entry_id}/{channel}"
-    name = "api:reolink_talk"
+    def __init__(
+        self,
+        relay: TalkRelay,
+        valid_path: Callable[[str], bool],
+        sample_rate: Callable[[], int],
+    ) -> None:
+        """Initialize the server."""
+        self._relay = relay
+        self._valid_path = valid_path
+        self._sample_rate = sample_rate
+        self._server: asyncio.Server | None = None
+        self.port: int | None = None
 
-    def __init__(self, hass: HomeAssistant) -> None:
-        """Initialize the talk view."""
-        self.hass = hass
+    async def start(self) -> None:
+        """Start listening on a free loopback port."""
+        if self._server is not None:
+            return
+        self._server = await asyncio.start_server(self._handle, "127.0.0.1", 0)
+        self.port = self._server.sockets[0].getsockname()[1]
 
-    async def post(
-        self, request: web.Request, config_entry_id: str, channel: str
-    ) -> web.Response:
-        """Play the posted audio on the camera speaker."""
-        try:
-            ch = int(channel)
-        except ValueError as err:
-            raise web.HTTPBadRequest(text=f"invalid channel {channel}") from err
-        if not valid_stream_token(
-            self.hass, config_entry_id, ch, request.query.get("token", "")
-        ):
-            raise web.HTTPUnauthorized
-        try:
-            host = get_host(self.hass, config_entry_id)
-        except Unresolvable as err:
-            raise web.HTTPNotFound from err
+    async def stop(self) -> None:
+        """Stop listening and end a running talk session."""
+        if self._server is not None:
+            self._server.close()
+            self._server = None
+            self.port = None
+        await self._relay.stop(wait=False)
 
-        relay = TalkRelay(host.api.baichuan, ch)
-        _LOGGER.debug("Talk backchannel of channel %s connected", ch)
+    def url(self, path: str) -> str | None:
+        """Return the RTSP URL go2rtc connects to."""
+        if self.port is None:
+            return None
+        return f"rtsp://127.0.0.1:{self.port}{TALK_SOURCE_MARKER}{path}"
+
+    async def _handle(
+        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        """Serve one go2rtc connection."""
+        _LOGGER.debug("Talk backchannel connected")
         try:
             while True:
                 try:
                     async with asyncio.timeout(TALK_IDLE_TIMEOUT):
-                        pcm = await request.content.readany()
+                        first = await reader.readexactly(1)
                 except TimeoutError:
-                    await relay.stop()
+                    # Nobody talks: free the speaker, keep the backchannel.
+                    await self._relay.stop()
+                    first = await reader.readexactly(1)
+                if first == b"$":
+                    header = await reader.readexactly(3)
+                    packet = await reader.readexactly(int.from_bytes(header[1:3]))
+                    if header[0] == 0:
+                        await self._audio(packet)
                     continue
-                if not pcm:
+                if not await self._request(first, reader, writer):
                     break
-                await relay.feed(pcm)
+        except (asyncio.IncompleteReadError, ConnectionError):
+            pass
         finally:
-            # The viewer left or ended the talk: play out what was said.
-            await relay.stop()
-            _LOGGER.debug("Talk backchannel of channel %s closed", ch)
-        return web.Response(status=HTTPStatus.NO_CONTENT)
+            # go2rtc ends the backchannel when the viewer leaves or stops
+            # talking: play out what was said.
+            await self._relay.stop()
+            writer.close()
+            _LOGGER.debug("Talk backchannel closed")
+
+    async def _audio(self, packet: bytes) -> None:
+        """Play one RTP packet."""
+        if (parsed := rtp_payload(packet)) is None:
+            return
+        payload_type, payload = parsed
+        if payload_type not in _G711_TABLES or not payload:
+            return
+        await self._relay.feed(g711_to_pcm(payload, payload_type, self._sample_rate()))
+
+    async def _request(
+        self,
+        first: bytes,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+    ) -> bool:
+        """Answer one RTSP request, return False to close the connection."""
+        head = first + await reader.readuntil(b"\r\n\r\n")
+        lines = head.decode("utf-8", "replace").split("\r\n")
+        method, _, rest = lines[0].partition(" ")
+        uri = rest.rpartition(" ")[0]
+        headers = {}
+        for line in lines[1:]:
+            key, sep, value = line.partition(":")
+            if sep:
+                headers[key.strip().lower()] = value.strip()
+        if (length := int(headers.get("content-length", "0") or 0)) > 0:
+            await reader.readexactly(length)
+
+        status = "200 OK"
+        extra: list[str] = []
+        body = b""
+        # SETUP names the track below the Content-Base of DESCRIBE.
+        path = urlsplit(uri).path.removesuffix("/trackID=0")
+        if method in ("DESCRIBE", "SETUP", "PLAY") and not self._valid_path(path):
+            status = "404 Not Found"
+        elif method == "OPTIONS":
+            extra.append("Public: OPTIONS, DESCRIBE, SETUP, PLAY, TEARDOWN, GET_PARAMETER")
+        elif method == "DESCRIBE":
+            body = (
+                "v=0\r\n"
+                "o=- 0 0 IN IP4 127.0.0.1\r\n"
+                "s=Reolink talk\r\n"
+                "c=IN IP4 127.0.0.1\r\n"
+                "t=0 0\r\n"
+                f"m=audio 0 RTP/AVP {RTP_PCMA} {RTP_PCMU}\r\n"
+                f"a=rtpmap:{RTP_PCMA} PCMA/{G711_RATE}\r\n"
+                f"a=rtpmap:{RTP_PCMU} PCMU/{G711_RATE}\r\n"
+                "a=control:trackID=0\r\n"
+                "a=sendonly\r\n"
+            ).encode()
+            base = uri if uri.endswith("/") else f"{uri}/"
+            extra += [f"Content-Base: {base}", "Content-Type: application/sdp"]
+        elif method == "SETUP":
+            transport = headers.get("transport", "")
+            if "interleaved=" not in transport:
+                status = "461 Unsupported Transport"
+            else:
+                extra += [f"Transport: {transport}", "Session: 1;timeout=60"]
+        elif method in ("PLAY", "GET_PARAMETER", "SET_PARAMETER"):
+            extra.append("Session: 1")
+        elif method == "TEARDOWN":
+            extra.append("Session: 1")
+        else:
+            status = "405 Method Not Allowed"
+
+        response = [f"RTSP/1.0 {status}", f"CSeq: {headers.get('cseq', '0')}"]
+        response += extra
+        response.append(f"Content-Length: {len(body)}")
+        writer.write(("\r\n".join(response) + "\r\n\r\n").encode() + body)
+        await writer.drain()
+        return method != "TEARDOWN"
