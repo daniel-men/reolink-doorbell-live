@@ -54,7 +54,7 @@ from .exceptions import (
 )
 from .hls import async_remove_leftover_hls_files
 from .host import ReolinkHost
-from .live import LiveStreamView
+from .live import LiveStreamView, async_stop_live_broadcasts
 from .services import async_setup_services
 from .util import ReolinkConfigEntry, ReolinkData, get_device_uid_and_ch, get_store
 from .views import PlaybackProxyView, ThumbnailView
@@ -367,6 +367,8 @@ async def async_unload_entry(
     """Unload a config entry."""
     host: ReolinkHost = config_entry.runtime_data.host
 
+    # Stop the live previews first, they use the connection that host.stop closes.
+    await async_stop_live_broadcasts(hass, config_entry.entry_id)
     await host.stop()
 
     host.api.baichuan.unregister_callback("privacy_mode_change_623")

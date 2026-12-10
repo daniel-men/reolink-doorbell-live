@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncGenerator, Callable
+from contextlib import aclosing
 from http import HTTPStatus
 import logging
 import secrets
@@ -26,8 +28,17 @@ _LOGGER = logging.getLogger(__name__)
 LIVE_STREAMS = {"sub", "main"}
 # A battery camera that is asleep needs a while to wake up and send its first frame.
 FIRST_FRAME_TIMEOUT = 30
-# hass.data key with the live camera entities, by (config entry id, channel)
+# Keep the preview running this long after the last viewer left. The frontend
+# opens HLS and WebRTC at almost the same time, and the stream component probes
+# the source before it reads it, so viewers come and go within seconds.
+LINGER_SECONDS = 5
+# Fragments buffered per viewer. A viewer that falls this far behind is dropped,
+# so one stuck reader cannot hold up the others.
+VIEWER_QUEUE_SIZE = 100
+# hass.data keys: live camera entities by (config entry id, channel), and the
+# running broadcasts by (config entry id, channel, stream)
 LIVE_CAMERAS_KEY = "reolink_live_cameras"
+LIVE_BROADCASTS_KEY = "reolink_live_broadcasts"
 
 
 def get_live_cameras(hass: HomeAssistant) -> dict[tuple[str, int], Any]:
@@ -35,14 +46,125 @@ def get_live_cameras(hass: HomeAssistant) -> dict[tuple[str, int], Any]:
     return hass.data.setdefault(LIVE_CAMERAS_KEY, {})
 
 
+def get_live_broadcasts(hass: HomeAssistant) -> dict[tuple[str, int, str], LiveBroadcast]:
+    """Return the live broadcasts, one per camera channel and stream."""
+    return hass.data.setdefault(LIVE_BROADCASTS_KEY, {})
+
+
+async def async_stop_live_broadcasts(hass: HomeAssistant, config_entry_id: str) -> None:
+    """Stop the live previews of a config entry, when it unloads."""
+    broadcasts = get_live_broadcasts(hass)
+    for key in [key for key in broadcasts if key[0] == config_entry_id]:
+        await broadcasts.pop(key).stop()
+
+
+class LiveBroadcast:
+    """One Baichuan live preview shared by all viewers of a channel and stream.
+
+    A battery camera allows one preview at a time, so the stream component
+    (HLS), go2rtc (WebRTC) and other viewers all read from this broadcast.
+    The preview starts with the first viewer and stops shortly after the last
+    one left, so the camera can sleep again.
+    """
+
+    def __init__(self, source: Callable[[], AsyncGenerator[bytes]]) -> None:
+        """Initialize the broadcast, source starts a new preview."""
+        self._source = source
+        self._viewers: set[asyncio.Queue[bytes | None]] = set()
+        self._header: bytes | None = None
+        self._task: asyncio.Task[None] | None = None
+        self._stop_handle: asyncio.TimerHandle | None = None
+        self.error: Exception | None = None
+
+    @property
+    def active(self) -> bool:
+        """Return True while the preview is running."""
+        return self._task is not None and not self._task.done()
+
+    @property
+    def viewers(self) -> int:
+        """Return the number of viewers."""
+        return len(self._viewers)
+
+    def add_viewer(self) -> asyncio.Queue[bytes | None]:
+        """Add a viewer and return its queue, None in the queue ends the stream."""
+        if self._stop_handle is not None:
+            self._stop_handle.cancel()
+            self._stop_handle = None
+        queue: asyncio.Queue[bytes | None] = asyncio.Queue(VIEWER_QUEUE_SIZE)
+        if self.active and self._header is not None:
+            # A late viewer needs the mp4 header before the next fragment.
+            queue.put_nowait(self._header)
+        self._viewers.add(queue)
+        if not self.active:
+            self.error = None
+            self._header = None
+            self._task = asyncio.get_running_loop().create_task(self._run())
+        return queue
+
+    def remove_viewer(self, queue: asyncio.Queue[bytes | None]) -> None:
+        """Remove a viewer, the preview stops when nobody watches for a while."""
+        self._viewers.discard(queue)
+        if self._viewers or not self.active or self._stop_handle is not None:
+            return
+        self._stop_handle = asyncio.get_running_loop().call_later(
+            LINGER_SECONDS, self._stop_if_idle
+        )
+
+    def _stop_if_idle(self) -> None:
+        self._stop_handle = None
+        if not self._viewers and self._task is not None:
+            self._task.cancel()
+
+    async def stop(self) -> None:
+        """Stop the preview now, for unloading."""
+        if self._stop_handle is not None:
+            self._stop_handle.cancel()
+            self._stop_handle = None
+        if self._task is not None:
+            self._task.cancel()
+            try:
+                await self._task
+            except asyncio.CancelledError:
+                pass
+
+    async def _run(self) -> None:
+        try:
+            # aclosing stops the Baichuan preview however the loop ends.
+            async with aclosing(self._source()) as chunks:
+                async for chunk in chunks:
+                    if self._header is None:
+                        self._header = chunk
+                    for queue in list(self._viewers):
+                        try:
+                            queue.put_nowait(chunk)
+                        except asyncio.QueueFull:
+                            _LOGGER.debug("Dropping a live viewer that fell behind")
+                            self._end_viewer(queue, drop=True)
+        except ReolinkError as err:
+            _LOGGER.debug("Live preview failed: %s", err)
+            self.error = err
+        finally:
+            self._header = None
+            for queue in list(self._viewers):
+                self._end_viewer(queue)
+
+    def _end_viewer(self, queue: asyncio.Queue[bytes | None], drop: bool = False) -> None:
+        """End a viewer after the data it has queued, or at once when dropped."""
+        self._viewers.discard(queue)
+        if drop or queue.full():
+            while not queue.empty():
+                queue.get_nowait()
+        queue.put_nowait(None)
+
+
 class LiveStreamView(HomeAssistantView):
     """Stream the live video of a battery camera as fragmented mp4.
 
     The view is not behind the Home Assistant login, because the stream is
-    read by the ffmpeg process of the stream component. Requests must carry
-    the current access token of the live camera entity instead.
-    The Baichuan live preview runs while the response is open. Closing the
-    response stops the preview, so the battery camera can go back to sleep.
+    read by the stream component and by go2rtc. Requests must carry the stream
+    secret of the live camera entity instead. The secret does not rotate like
+    the access token, so a stream that was set up keeps working.
     """
 
     requires_auth = False
@@ -54,15 +176,25 @@ class LiveStreamView(HomeAssistantView):
         self.hass = hass
 
     def _valid_token(self, config_entry_id: str, channel: int, token: str) -> bool:
-        """Return True if the token belongs to the live camera of this channel."""
+        """Return True if the token is the stream secret of the live camera."""
         camera: ReolinkLiveCamera | None = get_live_cameras(self.hass).get(
             (config_entry_id, channel)
         )
         if camera is None or not token.isascii():
             return False
-        return any(
-            secrets.compare_digest(valid, token) for valid in camera.access_tokens
-        )
+        return secrets.compare_digest(camera.stream_secret, token)
+
+    def _broadcast(self, config_entry_id: str, channel: int, stream: str) -> LiveBroadcast:
+        broadcasts = get_live_broadcasts(self.hass)
+        key = (config_entry_id, channel, stream)
+        if (broadcast := broadcasts.get(key)) is None:
+            host = get_host(self.hass, config_entry_id)
+            ffmpeg = get_ffmpeg_manager(self.hass).binary
+            broadcast = LiveBroadcast(
+                lambda: host.api.baichuan.stream_live_mp4(channel, stream, ffmpeg)
+            )
+            broadcasts[key] = broadcast
+        return broadcast
 
     async def get(
         self,
@@ -82,45 +214,42 @@ class LiveStreamView(HomeAssistantView):
             raise web.HTTPUnauthorized
 
         try:
-            host = get_host(self.hass, config_entry_id)
+            broadcast = self._broadcast(config_entry_id, ch, stream)
         except Unresolvable as err:
             raise web.HTTPNotFound from err
 
-        chunks = host.api.baichuan.stream_live_mp4(
-            ch, stream, get_ffmpeg_manager(self.hass).binary
-        )
-        # The Baichuan preview holds a lock on the camera until it is closed. Any
-        # way out of this view, including a viewer that gives up while we wait
-        # for the first frame, must close it, or the next viewer is refused.
+        queue = broadcast.add_viewer()
+        # Every way out of this view must remove the viewer, including a viewer
+        # that gives up while we wait for the first frame, or the preview keeps
+        # running and the camera stays awake.
         try:
-            # Start the preview before the response, so a camera that does not
-            # answer gives a proper error instead of an empty response.
+            # Wait for the first data before the response, so a camera that does
+            # not answer gives a proper error instead of an empty response.
             try:
                 async with asyncio.timeout(FIRST_FRAME_TIMEOUT):
-                    first = await anext(chunks, None)
-            except ReolinkError as err:
-                _LOGGER.debug("Live stream of channel %s failed: %s", ch, err)
-                return web.Response(text=str(err), status=HTTPStatus.SERVICE_UNAVAILABLE)
+                    first = await queue.get()
             except TimeoutError:
                 _LOGGER.debug("Live stream of channel %s sent no video in time", ch)
                 return web.Response(
                     text="camera did not send live video in time",
                     status=HTTPStatus.SERVICE_UNAVAILABLE,
                 )
+            if first is None:
+                text = str(broadcast.error or "live stream ended")
+                return web.Response(text=text, status=HTTPStatus.SERVICE_UNAVAILABLE)
 
             response = web.StreamResponse(
                 headers={"Content-Type": "video/mp4", "Cache-Control": "no-cache"}
             )
             await response.prepare(request)
             try:
-                if first is not None:
-                    await response.write(first)
-                async for chunk in chunks:
+                chunk: bytes | None = first
+                while chunk is not None:
                     await response.write(chunk)
+                    chunk = await queue.get()
             except ConnectionResetError:
                 # The viewer closed the stream.
                 _LOGGER.debug("Live viewer of channel %s left", ch)
             return response
         finally:
-            # Stops the Baichuan preview, so the camera can sleep again.
-            await chunks.aclose()
+            broadcast.remove_viewer(queue)

@@ -4,6 +4,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 import logging
+import secrets
 from typing import override
 
 from reolink_aio.api import Host
@@ -21,7 +22,7 @@ from homeassistant.helpers.network import NoURLAvailableError, get_url
 from homeassistant.util import dt as dt_util
 
 from .entity import ReolinkChannelCoordinatorEntity, ReolinkChannelEntityDescription
-from .live import LiveStreamView, get_live_cameras
+from .live import LiveStreamView, get_live_broadcasts, get_live_cameras
 from .util import ReolinkConfigEntry, ReolinkData, raise_translated_error
 
 # Default stream of the live camera. The sub stream keeps the battery use low.
@@ -249,6 +250,11 @@ class ReolinkLiveCamera(ReolinkChannelCoordinatorEntity, Camera):
         Camera.__init__(self)
         self._attr_name = "Live"
         self._attr_supported_features = CameraEntityFeature.STREAM
+        # Authenticates the stream URL. Unlike the access token it does not
+        # rotate, so the stream component and go2rtc keep a working URL. It is
+        # new after every restart.
+        self.stream_secret = secrets.token_urlsafe(32)
+        self._last_image: bytes | None = None
 
     async def async_added_to_hass(self) -> None:
         """Register the camera so the stream view can check its access token."""
@@ -262,7 +268,7 @@ class ReolinkLiveCamera(ReolinkChannelCoordinatorEntity, Camera):
 
     @override
     async def stream_source(self) -> str | None:
-        """Return the local URL of the live stream, authenticated by the access token."""
+        """Return the local URL of the live stream, authenticated by the stream secret."""
         try:
             base_url = get_url(self.hass, allow_external=False, allow_cloud=False)
         except NoURLAvailableError:
@@ -273,12 +279,28 @@ class ReolinkLiveCamera(ReolinkChannelCoordinatorEntity, Camera):
             channel=self._channel,
             stream=LIVE_STREAM,
         )
-        return f"{base_url}{path}?token={self.access_tokens[-1]}"
+        return f"{base_url}{path}?token={self.stream_secret}"
 
     @raise_translated_error
     @override
     async def async_camera_image(
         self, width: int | None = None, height: int | None = None
     ) -> bytes | None:
-        """Return a still image of the live stream."""
-        return await self._host.api.get_snapshot(self._channel, LIVE_STREAM)
+        """Return a still image of the camera, without waking it for a thumbnail.
+
+        While the live preview runs, a snapshot would mix its data with the
+        preview, and a sleeping camera would wake up for every dashboard
+        refresh. In both cases the last image is returned instead.
+        """
+        broadcast = get_live_broadcasts(self.hass).get(
+            (self.coordinator.config_entry.entry_id, self._channel, LIVE_STREAM)
+        )
+        streaming = broadcast is not None and broadcast.active
+        if self._last_image is not None and (
+            streaming or self._host.api.sleeping(self._channel)
+        ):
+            return self._last_image
+        if streaming:
+            return None
+        self._last_image = await self._host.api.get_snapshot(self._channel, LIVE_STREAM)
+        return self._last_image

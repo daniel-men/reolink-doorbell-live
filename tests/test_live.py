@@ -65,7 +65,7 @@ class FakeResponse:
 
 def _hass_with_camera(token: str = TOKEN, channel: int = 0) -> Any:
     hass = SimpleNamespace(data={})
-    camera = SimpleNamespace(access_tokens=[token])
+    camera = SimpleNamespace(stream_secret=token, access_tokens=["rotating"])
     live.get_live_cameras(hass)[(ENTRY_ID, channel)] = camera
     return hass
 
@@ -87,6 +87,7 @@ def patch_env(monkeypatch: pytest.MonkeyPatch):
             live, "get_ffmpeg_manager", lambda hass: SimpleNamespace(binary="ffmpeg")
         )
         monkeypatch.setattr(live.web, "StreamResponse", response_cls)
+        monkeypatch.setattr(live, "LINGER_SECONDS", 0)
 
     return apply
 
@@ -153,17 +154,15 @@ def test_camera_failure_returns_503_and_closes(patch_env) -> None:
     assert stream.closed
 
 
-def test_previous_token_stays_valid_after_rotation(patch_env) -> None:
-    # HA keeps the last two access tokens of a camera entity
+def test_access_token_is_not_accepted(patch_env) -> None:
+    # The access token rotates every 5 minutes, so the stream URL uses the
+    # fixed stream secret instead, and only that is accepted.
     stream = FakeStream([b"moof"])
     patch_env(_host_with_stream(stream))
-    hass = SimpleNamespace(data={})
-    live.get_live_cameras(hass)[(ENTRY_ID, 0)] = SimpleNamespace(
-        access_tokens=["old", TOKEN]
-    )
-    view = LiveStreamView(hass)
-    response = asyncio.run(view.get(_request(f"token={TOKEN}"), ENTRY_ID, "0", "sub"))
-    assert response.written == [b"moof"]
+    view = LiveStreamView(_hass_with_camera())
+    with pytest.raises(web.HTTPUnauthorized):
+        asyncio.run(view.get(_request("token=rotating"), ENTRY_ID, "0", "sub"))
+    assert not stream.started
 
 
 class HangingStream(FakeStream):
@@ -204,3 +203,159 @@ def test_viewer_gone_before_first_frame_releases_preview(patch_env, monkeypatch)
 
     asyncio.run(viewer_gives_up())
     assert stream.closed
+
+
+class LiveFeed:
+    """A camera preview the test feeds by hand, counts how often it is started."""
+
+    def __init__(self) -> None:
+        self.queue: asyncio.Queue[bytes | None] = asyncio.Queue()
+        self.starts = 0
+        self.closed = 0
+
+    def source(self, *args: Any) -> Any:
+        self.starts += 1
+        feed = self
+
+        async def gen():
+            try:
+                while (chunk := await feed.queue.get()) is not None:
+                    yield chunk
+            finally:
+                feed.closed += 1
+
+        return gen()
+
+
+class SlowResponse(FakeResponse):
+    """A viewer that reads until the test stops it."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__()
+        self.got = asyncio.Event()
+
+    async def write(self, data: bytes) -> None:
+        self.written.append(data)
+        self.got.set()
+
+
+async def _settle() -> None:
+    for _ in range(5):
+        await asyncio.sleep(0)
+
+
+def test_two_viewers_share_one_preview(patch_env) -> None:
+    # HLS and WebRTC open the stream at the same time; the camera allows one preview.
+    feed = LiveFeed()
+    responses: list[SlowResponse] = []
+
+    def make(*a: Any, **k: Any) -> SlowResponse:
+        responses.append(SlowResponse())
+        return responses[-1]
+
+    patch_env(SimpleNamespace(api=SimpleNamespace(baichuan=SimpleNamespace(stream_live_mp4=feed.source))), response_cls=make)
+    view = LiveStreamView(_hass_with_camera())
+
+    async def run() -> None:
+        a = asyncio.create_task(view.get(_request(f"token={TOKEN}"), ENTRY_ID, "0", "sub"))
+        b = asyncio.create_task(view.get(_request(f"token={TOKEN}"), ENTRY_ID, "0", "sub"))
+        await _settle()
+        for chunk in (b"header", b"frag1", None):
+            feed.queue.put_nowait(chunk)
+        await asyncio.gather(a, b)
+
+    asyncio.run(run())
+    assert feed.starts == 1
+    assert [r.written for r in responses] == [[b"header", b"frag1"]] * 2
+    assert feed.closed == 1
+
+
+def test_late_viewer_gets_header_first(patch_env) -> None:
+    feed = LiveFeed()
+    responses: list[SlowResponse] = []
+
+    def make(*a: Any, **k: Any) -> SlowResponse:
+        responses.append(SlowResponse())
+        return responses[-1]
+
+    patch_env(SimpleNamespace(api=SimpleNamespace(baichuan=SimpleNamespace(stream_live_mp4=feed.source))), response_cls=make)
+    view = LiveStreamView(_hass_with_camera())
+
+    async def run() -> None:
+        a = asyncio.create_task(view.get(_request(f"token={TOKEN}"), ENTRY_ID, "0", "sub"))
+        await _settle()
+        feed.queue.put_nowait(b"header")
+        feed.queue.put_nowait(b"frag1")
+        await _settle()
+        b = asyncio.create_task(view.get(_request(f"token={TOKEN}"), ENTRY_ID, "0", "sub"))
+        await _settle()
+        feed.queue.put_nowait(b"frag2")
+        feed.queue.put_nowait(None)
+        await asyncio.gather(a, b)
+
+    asyncio.run(run())
+    assert feed.starts == 1
+    assert responses[0].written == [b"header", b"frag1", b"frag2"]
+    assert responses[1].written == [b"header", b"frag2"]
+
+
+def test_preview_runs_until_last_viewer_leaves(patch_env, monkeypatch) -> None:
+    feed = LiveFeed()
+    patch_env(SimpleNamespace(api=SimpleNamespace(baichuan=SimpleNamespace(stream_live_mp4=feed.source))), response_cls=SlowResponse)
+    monkeypatch.setattr(live, "LINGER_SECONDS", 0.05)
+    view = LiveStreamView(_hass_with_camera())
+
+    async def run() -> None:
+        a = asyncio.create_task(view.get(_request(f"token={TOKEN}"), ENTRY_ID, "0", "sub"))
+        b = asyncio.create_task(view.get(_request(f"token={TOKEN}"), ENTRY_ID, "0", "sub"))
+        await _settle()
+        feed.queue.put_nowait(b"header")
+        await _settle()
+        a.cancel()
+        await asyncio.sleep(0.1)
+        assert feed.closed == 0  # one viewer is still watching
+        b.cancel()
+        await asyncio.sleep(0.02)
+        assert feed.closed == 0  # lingers briefly for a viewer that reconnects
+        await asyncio.sleep(0.1)
+        assert feed.closed == 1
+        broadcast = live.get_live_broadcasts(view.hass)[(ENTRY_ID, 0, "sub")]
+        assert not broadcast.active
+
+    asyncio.run(run())
+
+
+def test_viewer_that_falls_behind_is_dropped(patch_env, monkeypatch) -> None:
+    monkeypatch.setattr(live, "VIEWER_QUEUE_SIZE", 2)
+    feed = LiveFeed()
+    patch_env(SimpleNamespace(api=SimpleNamespace(baichuan=SimpleNamespace(stream_live_mp4=feed.source))))
+
+    async def run() -> None:
+        broadcast = live.LiveBroadcast(feed.source)
+        stuck = broadcast.add_viewer()
+        for chunk in (b"h", b"f1", b"f2", b"f3"):
+            feed.queue.put_nowait(chunk)
+        await _settle()
+        assert broadcast.viewers == 0
+        assert stuck.get_nowait() is None  # told to end
+        await broadcast.stop()
+
+    asyncio.run(run())
+    assert feed.closed == 1
+
+
+def test_stop_live_broadcasts_on_unload(patch_env) -> None:
+    feed = LiveFeed()
+    patch_env(SimpleNamespace(api=SimpleNamespace(baichuan=SimpleNamespace(stream_live_mp4=feed.source))))
+    hass = _hass_with_camera()
+
+    async def run() -> None:
+        view = LiveStreamView(hass)
+        broadcast = view._broadcast(ENTRY_ID, 0, "sub")
+        broadcast.add_viewer()
+        await _settle()
+        await live.async_stop_live_broadcasts(hass, ENTRY_ID)
+        assert live.get_live_broadcasts(hass) == {}
+
+    asyncio.run(run())
+    assert feed.closed == 1
