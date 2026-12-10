@@ -88,6 +88,8 @@ def patch_env(monkeypatch: pytest.MonkeyPatch):
         )
         monkeypatch.setattr(live.web, "StreamResponse", response_cls)
         monkeypatch.setattr(live, "LINGER_SECONDS", 0)
+        # the remux to MPEG-TS has its own tests with a real ffmpeg
+        monkeypatch.setattr(live, "remux_mpegts", lambda chunks, ffmpeg: chunks)
 
     return apply
 
@@ -270,7 +272,8 @@ def test_two_viewers_share_one_preview(patch_env) -> None:
     assert feed.closed == 1
 
 
-def test_late_viewer_gets_header_first(patch_env) -> None:
+def test_late_viewer_joins_at_next_chunk(patch_env) -> None:
+    # The view serves MPEG-TS, which repeats its tables, so no header is replayed.
     feed = LiveFeed()
     responses: list[SlowResponse] = []
 
@@ -296,7 +299,26 @@ def test_late_viewer_gets_header_first(patch_env) -> None:
     asyncio.run(run())
     assert feed.starts == 1
     assert responses[0].written == [b"header", b"frag1", b"frag2"]
-    assert responses[1].written == [b"header", b"frag2"]
+    assert responses[1].written == [b"frag2"]
+
+
+def test_mp4_broadcast_replays_header_to_late_viewer() -> None:
+    feed = LiveFeed()
+
+    async def run() -> None:
+        broadcast = live.LiveBroadcast(feed.source, has_header=True)
+        first = broadcast.add_viewer()
+        feed.queue.put_nowait(b"header")
+        feed.queue.put_nowait(b"frag1")
+        await _settle()
+        late = broadcast.add_viewer()
+        feed.queue.put_nowait(b"frag2")
+        await _settle()
+        assert [first.get_nowait() for _ in range(3)] == [b"header", b"frag1", b"frag2"]
+        assert [late.get_nowait() for _ in range(2)] == [b"header", b"frag2"]
+        await broadcast.stop()
+
+    asyncio.run(run())
 
 
 def test_preview_runs_until_last_viewer_leaves(patch_env, monkeypatch) -> None:

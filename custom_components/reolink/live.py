@@ -35,6 +35,11 @@ LINGER_SECONDS = 5
 # Fragments buffered per viewer. A viewer that falls this far behind is dropped,
 # so one stuck reader cannot hold up the others.
 VIEWER_QUEUE_SIZE = 100
+# MPEG-TS packet size. Chunks are whole packets, so a viewer that joins late
+# starts at a packet boundary.
+TS_PACKET_SIZE = 188
+# Read size of the remuxer output, in packets (about 12 KB).
+TS_READ_PACKETS = 64
 # hass.data keys: live camera entities by (config entry id, channel), and the
 # running broadcasts by (config entry id, channel, stream)
 LIVE_CAMERAS_KEY = "reolink_live_cameras"
@@ -49,6 +54,74 @@ def get_live_cameras(hass: HomeAssistant) -> dict[tuple[str, int], Any]:
 def get_live_broadcasts(hass: HomeAssistant) -> dict[tuple[str, int, str], LiveBroadcast]:
     """Return the live broadcasts, one per camera channel and stream."""
     return hass.data.setdefault(LIVE_BROADCASTS_KEY, {})
+
+
+async def remux_mpegts(
+    chunks: AsyncGenerator[bytes], ffmpeg: str
+) -> AsyncGenerator[bytes]:
+    """Remux fragmented mp4 into MPEG-TS, without re-encoding.
+
+    go2rtc (WebRTC) cannot read mp4 over HTTP, and the stream component (HLS)
+    reads both, so the live view serves MPEG-TS. Yields whole TS packets.
+    """
+    process = await asyncio.create_subprocess_exec(
+        ffmpeg,
+        "-hide_banner",
+        "-loglevel", "error",
+        "-fflags", "nobuffer",
+        # The mp4 header already describes the streams, so start output at once.
+        "-probesize", "65536",
+        "-analyzeduration", "0",
+        "-f", "mp4",
+        "-i", "pipe:0",
+        "-map", "0",
+        "-c", "copy",
+        "-f", "mpegts",
+        "-muxdelay", "0",
+        "-muxpreload", "0",
+        "-flush_packets", "1",
+        "pipe:1",
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL,
+    )
+    assert process.stdin is not None and process.stdout is not None
+    stdin, stdout = process.stdin, process.stdout
+
+    async def feed() -> None:
+        try:
+            async for chunk in chunks:
+                stdin.write(chunk)
+                await stdin.drain()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        finally:
+            if not stdin.is_closing():
+                stdin.close()
+
+    feeder = asyncio.get_running_loop().create_task(feed())
+    rest = b""
+    try:
+        while data := await stdout.read(TS_PACKET_SIZE * TS_READ_PACKETS):
+            data = rest + data
+            whole = len(data) - len(data) % TS_PACKET_SIZE
+            rest = data[whole:]
+            if whole:
+                yield data[:whole]
+        # The camera side ended or failed, report its error.
+        await feeder
+    finally:
+        feeder.cancel()
+        try:
+            await feeder
+        except asyncio.CancelledError:
+            pass
+        # aclose of the source stops the Baichuan preview, even when the
+        # feeder was cancelled before it started iterating.
+        await chunks.aclose()
+        if process.returncode is None:
+            process.kill()
+            await process.wait()
 
 
 async def async_stop_live_broadcasts(hass: HomeAssistant, config_entry_id: str) -> None:
@@ -67,9 +140,16 @@ class LiveBroadcast:
     one left, so the camera can sleep again.
     """
 
-    def __init__(self, source: Callable[[], AsyncGenerator[bytes]]) -> None:
-        """Initialize the broadcast, source starts a new preview."""
+    def __init__(
+        self, source: Callable[[], AsyncGenerator[bytes]], has_header: bool = True
+    ) -> None:
+        """Initialize the broadcast, source starts a new preview.
+
+        has_header: the first chunk is a header (mp4) that a late viewer needs
+        first. MPEG-TS repeats its tables, so it needs none.
+        """
         self._source = source
+        self._has_header = has_header
         self._viewers: set[asyncio.Queue[bytes | None]] = set()
         self._header: bytes | None = None
         self._task: asyncio.Task[None] | None = None
@@ -133,7 +213,7 @@ class LiveBroadcast:
             # aclosing stops the Baichuan preview however the loop ends.
             async with aclosing(self._source()) as chunks:
                 async for chunk in chunks:
-                    if self._header is None:
+                    if self._has_header and self._header is None:
                         self._header = chunk
                     for queue in list(self._viewers):
                         try:
@@ -143,6 +223,9 @@ class LiveBroadcast:
                             self._end_viewer(queue, drop=True)
         except ReolinkError as err:
             _LOGGER.debug("Live preview failed: %s", err)
+            self.error = err
+        except Exception as err:
+            _LOGGER.exception("Live preview failed")
             self.error = err
         finally:
             self._header = None
@@ -159,7 +242,7 @@ class LiveBroadcast:
 
 
 class LiveStreamView(HomeAssistantView):
-    """Stream the live video of a battery camera as fragmented mp4.
+    """Stream the live video of a battery camera as MPEG-TS.
 
     The view is not behind the Home Assistant login, because the stream is
     read by the stream component and by go2rtc. Requests must carry the stream
@@ -191,7 +274,10 @@ class LiveStreamView(HomeAssistantView):
             host = get_host(self.hass, config_entry_id)
             ffmpeg = get_ffmpeg_manager(self.hass).binary
             broadcast = LiveBroadcast(
-                lambda: host.api.baichuan.stream_live_mp4(channel, stream, ffmpeg)
+                lambda: remux_mpegts(
+                    host.api.baichuan.stream_live_mp4(channel, stream, ffmpeg), ffmpeg
+                ),
+                has_header=False,
             )
             broadcasts[key] = broadcast
         return broadcast
@@ -239,7 +325,7 @@ class LiveStreamView(HomeAssistantView):
                 return web.Response(text=text, status=HTTPStatus.SERVICE_UNAVAILABLE)
 
             response = web.StreamResponse(
-                headers={"Content-Type": "video/mp4", "Cache-Control": "no-cache"}
+                headers={"Content-Type": "video/mp2t", "Cache-Control": "no-cache"}
             )
             await response.prepare(request)
             try:
