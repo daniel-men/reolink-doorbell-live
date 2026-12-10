@@ -164,3 +164,43 @@ def test_previous_token_stays_valid_after_rotation(patch_env) -> None:
     view = LiveStreamView(hass)
     response = asyncio.run(view.get(_request(f"token={TOKEN}"), ENTRY_ID, "0", "sub"))
     assert response.written == [b"moof"]
+
+
+class HangingStream(FakeStream):
+    """A camera that never sends a frame, like a sleeping battery camera."""
+
+    async def __anext__(self) -> bytes:
+        await asyncio.sleep(10)
+        raise StopAsyncIteration
+
+
+def test_camera_silent_times_out_and_releases_preview(patch_env, monkeypatch) -> None:
+    # The preview must be closed when the camera sends nothing, so the next
+    # viewer is not refused with "cannot receive multiple payloads".
+    stream = HangingStream([])
+    patch_env(_host_with_stream(stream))
+    monkeypatch.setattr(live, "FIRST_FRAME_TIMEOUT", 0.05)
+    view = LiveStreamView(_hass_with_camera())
+    response = asyncio.run(view.get(_request(f"token={TOKEN}"), ENTRY_ID, "0", "sub"))
+    assert response.status == 503
+    assert stream.closed
+
+
+def test_viewer_gone_before_first_frame_releases_preview(patch_env, monkeypatch) -> None:
+    # A viewer that gives up while we wait must not leave the preview running.
+    stream = HangingStream([])
+    patch_env(_host_with_stream(stream))
+    monkeypatch.setattr(live, "FIRST_FRAME_TIMEOUT", 30)
+    view = LiveStreamView(_hass_with_camera())
+
+    async def viewer_gives_up() -> None:
+        task = asyncio.create_task(
+            view.get(_request(f"token={TOKEN}"), ENTRY_ID, "0", "sub")
+        )
+        await asyncio.sleep(0.05)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(viewer_gives_up())
+    assert stream.closed

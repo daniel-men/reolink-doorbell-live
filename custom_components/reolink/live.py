@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from http import HTTPStatus
 import logging
 import secrets
@@ -23,6 +24,8 @@ if TYPE_CHECKING:
 _LOGGER = logging.getLogger(__name__)
 
 LIVE_STREAMS = {"sub", "main"}
+# A battery camera that is asleep needs a while to wake up and send its first frame.
+FIRST_FRAME_TIMEOUT = 30
 # hass.data key with the live camera entities, by (config entry id, channel)
 LIVE_CAMERAS_KEY = "reolink_live_cameras"
 
@@ -86,28 +89,38 @@ class LiveStreamView(HomeAssistantView):
         chunks = host.api.baichuan.stream_live_mp4(
             ch, stream, get_ffmpeg_manager(self.hass).binary
         )
-        # Start the preview before the response, so a camera that does not
-        # answer gives a proper error instead of an empty response.
+        # The Baichuan preview holds a lock on the camera until it is closed. Any
+        # way out of this view, including a viewer that gives up while we wait
+        # for the first frame, must close it, or the next viewer is refused.
         try:
-            first = await anext(chunks, None)
-        except ReolinkError as err:
-            await chunks.aclose()
-            _LOGGER.debug("Live stream of channel %s failed: %s", ch, err)
-            return web.Response(text=str(err), status=HTTPStatus.SERVICE_UNAVAILABLE)
+            # Start the preview before the response, so a camera that does not
+            # answer gives a proper error instead of an empty response.
+            try:
+                async with asyncio.timeout(FIRST_FRAME_TIMEOUT):
+                    first = await anext(chunks, None)
+            except ReolinkError as err:
+                _LOGGER.debug("Live stream of channel %s failed: %s", ch, err)
+                return web.Response(text=str(err), status=HTTPStatus.SERVICE_UNAVAILABLE)
+            except TimeoutError:
+                _LOGGER.debug("Live stream of channel %s sent no video in time", ch)
+                return web.Response(
+                    text="camera did not send live video in time",
+                    status=HTTPStatus.SERVICE_UNAVAILABLE,
+                )
 
-        response = web.StreamResponse(
-            headers={"Content-Type": "video/mp4", "Cache-Control": "no-cache"}
-        )
-        await response.prepare(request)
-        try:
-            if first is not None:
-                await response.write(first)
-            async for chunk in chunks:
-                await response.write(chunk)
-        except ConnectionResetError:
-            # The viewer closed the stream.
-            _LOGGER.debug("Live viewer of channel %s left", ch)
+            response = web.StreamResponse(
+                headers={"Content-Type": "video/mp4", "Cache-Control": "no-cache"}
+            )
+            await response.prepare(request)
+            try:
+                if first is not None:
+                    await response.write(first)
+                async for chunk in chunks:
+                    await response.write(chunk)
+            except ConnectionResetError:
+                # The viewer closed the stream.
+                _LOGGER.debug("Live viewer of channel %s left", ch)
+            return response
         finally:
             # Stops the Baichuan preview, so the camera can sleep again.
             await chunks.aclose()
-        return response
