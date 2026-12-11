@@ -43,6 +43,8 @@ LIVE_ENTITY_DESCRIPTION = ReolinkChannelEntityDescription(key="live")
 # then finds the doorbell already streaming: Alexa gives a camera only 5 s to
 # answer, and waking the doorbell alone can take that long.
 PREWARM_SECONDS = 30
+# Baichuan push command of motion, AI and visitor (doorbell press) events
+VISITOR_CMD_ID = 33
 
 _LOGGER = logging.getLogger(__name__)
 PARALLEL_UPDATES = 0
@@ -302,16 +304,31 @@ class ReolinkLiveCamera(ReolinkChannelCoordinatorEntity, Camera):
             self.async_on_remove(
                 async_dispatcher_connect(self.hass, signal, self._async_handle_event)
             )
+        # A battery doorbell reports the press over Baichuan push (cmd 33),
+        # not over the dispatcher signals of ONVIF and webhooks.
+        self._host.api.baichuan.register_callback(
+            self._visitor_callback_id, self._visitor_push_callback, VISITOR_CMD_ID
+        )
 
     async def async_will_remove_from_hass(self) -> None:
         """Unregister the camera."""
         get_live_cameras(self.hass).pop((self.coordinator.config_entry.entry_id, self._channel), None)
+        self._host.api.baichuan.unregister_callback(self._visitor_callback_id)
         if self._prewarm_end is not None:
             self._prewarm_end.cancel()
             self._prewarm_end = None
         await self._async_end_prewarm()
         await self._talk_server.stop()
         await super().async_will_remove_from_hass()
+
+    @property
+    def _visitor_callback_id(self) -> str:
+        """Return the Baichuan callback id of the visitor push."""
+        return f"camera_{self._attr_unique_id}_visitor"
+
+    def _visitor_push_callback(self) -> None:
+        """Handle a Baichuan visitor push on the event loop."""
+        self.hass.async_create_task(self._async_handle_event("visitor"))
 
     async def _async_handle_event(self, event: str) -> None:
         """Start the stream when the doorbell rings."""

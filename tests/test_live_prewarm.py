@@ -155,3 +155,30 @@ def test_failure_is_logged_not_raised(
     asyncio.run(run())
     assert preload.calls == []
     assert "Could not start the live stream" in caplog.text
+
+
+def test_baichuan_visitor_push_starts_the_stream(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A battery doorbell reports the press over Baichuan, not the dispatcher."""
+    preload = FakePreload()
+
+    async def run() -> None:
+        camera = _camera(preload, monkeypatch)
+        callbacks: dict[str, Any] = {}
+        camera._host.api.baichuan = SimpleNamespace(
+            register_callback=lambda cid, cb, cmd: callbacks.setdefault((cid, cmd), cb),
+        )
+        camera._attr_unique_id = "uid_live"
+        camera._host.api.baichuan.register_callback(
+            camera._visitor_callback_id,
+            camera._visitor_push_callback,
+            camera_module.VISITOR_CMD_ID,
+        )
+        [push] = [cb for (cid, cmd), cb in callbacks.items() if cmd == 33]
+        camera._host.api.visitor = True
+        push()
+        await asyncio.sleep(0.01)
+        await camera._prewarm_task
+        camera._prewarm_end.cancel()
+
+    asyncio.run(run())
+    assert preload.calls == [("enable", IDENTIFIER)]
