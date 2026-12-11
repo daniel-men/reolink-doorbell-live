@@ -75,9 +75,82 @@ def test_send_failure_ends_session_without_waiting() -> None:
 
     api.send_talk_audio = fail  # type: ignore[method-assign]
     relay = TalkRelay(api, 0)
-    asyncio.run(relay.feed(b"\1" * 640))
+    asyncio.run(relay.feed(LOUD))
     assert not relay.talking
     assert api.stops == [False]
+
+
+# 20 ms of 16 bit PCM: speech level, and the near-silence a viewer without a
+# microphone sends (the Alexa camera view on a Fire TV does this).
+LOUD = struct.pack("<320h", *([3000, -3000] * 160))
+QUIET = struct.pack("<320h", *([40, -40] * 160))
+
+
+class FakeClock:
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def test_pcm_level() -> None:
+    assert live.pcm_level(LOUD) == 3000
+    assert live.pcm_level(QUIET) == 40
+    assert live.pcm_level(b"") == 0
+    assert live.pcm_level(b"\1") == 0  # a stray odd byte is ignored
+
+
+def test_silence_never_starts_talk() -> None:
+    api = FakeTalkApi()
+    clock = FakeClock()
+    relay = TalkRelay(api, 0, clock)
+
+    async def run() -> None:
+        for _ in range(500):  # 10 s of near-silence, packet after packet
+            clock.now += 0.02
+            await relay.feed(QUIET)
+
+    asyncio.run(run())
+    assert api.sessions == []
+    assert not relay.talking
+
+
+def test_silence_after_speech_frees_speaker() -> None:
+    api = FakeTalkApi()
+    clock = FakeClock()
+    relay = TalkRelay(api, 0, clock)
+
+    async def run() -> None:
+        await relay.feed(LOUD)
+        assert relay.talking
+        clock.now = 0.5
+        await relay.feed(QUIET)  # the tail of a word is still played
+        assert relay.talking
+        clock.now = 1.0
+        await relay.feed(QUIET)  # a second of silence: speaker freed
+        assert not relay.talking
+        clock.now = 5.0
+        await relay.feed(QUIET)  # more silence starts nothing
+
+    asyncio.run(run())
+    assert [bytes(s) for s in api.sessions] == [LOUD + QUIET]
+    assert api.stops == [True]
+
+
+def test_short_pauses_keep_one_session() -> None:
+    api = FakeTalkApi()
+    clock = FakeClock()
+    relay = TalkRelay(api, 0, clock)
+
+    async def run() -> None:
+        for now, pcm in ((0.0, LOUD), (0.5, QUIET), (0.9, LOUD), (1.5, QUIET)):
+            clock.now = now
+            await relay.feed(pcm)
+
+    asyncio.run(run())
+    assert relay.talking
+    assert len(api.sessions) == 1
 
 
 # --- G.711 and RTP -------------------------------------------------------------
@@ -239,6 +312,42 @@ def test_rtsp_backchannel_plays_audio_on_speaker(monkeypatch: pytest.MonkeyPatch
     out = struct.unpack(f"<{len(first) // 2}h", first)
     assert max(out) > 7000  # the tone came through, not silence
     assert len(api.sessions) == 2
+
+
+def test_rtsp_backchannel_ignores_viewer_without_microphone(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A viewer that streams near-silence the whole time leaves the speaker off."""
+    monkeypatch.setattr(live, "TALK_IDLE_TIMEOUT", 0.3)
+    api = FakeTalkApi()
+    server = _server(api)
+    # A-law 0xD5 decodes to +8: the silence a browser or Alexa sends.
+    silence = bytes([0xD5]) * 160
+
+    async def run() -> None:
+        await server.start()
+        url = server.url(SECRET)
+        assert url is not None
+        client = Go2rtcLikeClient(url)
+        await client.connect(server.port or 0)
+        status, res, _ = await client.request("DESCRIBE", url, {"Accept": "application/sdp"})
+        assert status == 200
+        base = res["content-base"]
+        await client.request(
+            "SETUP", base + "trackID=0",
+            {"Transport": "RTP/AVP/TCP;unicast;interleaved=0-1"},
+        )
+        await client.request("PLAY", base, {"Session": "1"})
+        for seq in range(50):  # packets never pause, as with the Fire TV
+            await client.send_rtp(8, silence, seq)
+            await asyncio.sleep(0.02)
+        client.writer.close()
+        await asyncio.sleep(0.1)
+        await server.stop()
+
+    asyncio.run(run())
+    assert api.sessions == []
+    assert not api.active
 
 
 def test_rtsp_backchannel_rejects_wrong_secret() -> None:

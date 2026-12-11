@@ -8,8 +8,10 @@ from collections.abc import AsyncGenerator, Callable
 from contextlib import aclosing
 from http import HTTPStatus
 import logging
+import math
 import secrets
 import sys
+import time
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
@@ -359,6 +361,11 @@ class LiveStreamView(HomeAssistantView):
 # Seconds without microphone audio that end the talk session on the camera, so
 # the speaker is free for other audio between pushes of the talk button.
 TALK_IDLE_TIMEOUT = 1.0
+# RMS level of 16 bit PCM below which incoming audio counts as silence. Viewers
+# without a microphone, such as the Alexa camera view on a Fire TV, keep sending
+# near-silent audio for as long as they watch; played on the speaker, it is
+# heard as static. About -44 dBFS: far below speech held near a microphone.
+TALK_SILENCE_LEVEL = 200
 # Marks the backchannel among the go2rtc producers of a stream.
 TALK_SOURCE_MARKER = "/reolink-talk/"
 # Sample rate of G.711 audio.
@@ -419,6 +426,17 @@ def _swap(samples: list[int]) -> bytes:
     return pcm.tobytes()
 
 
+def pcm_level(pcm: bytes) -> float:
+    """Return the RMS level of 16 bit little endian mono PCM."""
+    samples = array("h")
+    samples.frombytes(pcm[: len(pcm) - len(pcm) % 2])
+    if sys.byteorder != "little":
+        samples.byteswap()
+    if not samples:
+        return 0.0
+    return math.sqrt(sum(s * s for s in samples) / len(samples))
+
+
 def rtp_payload(packet: bytes) -> tuple[int, bytes] | None:
     """Return the payload type and payload of an RTP packet."""
     if len(packet) < 12 or packet[0] >> 6 != 2:
@@ -439,19 +457,35 @@ def rtp_payload(packet: bytes) -> tuple[int, bytes] | None:
 class TalkRelay:
     """Play a stream of PCM audio on the camera speaker.
 
-    A talk session is started when audio arrives and stopped after a pause, so
-    the backchannel may stay connected while nobody talks.
+    A talk session is started when audible audio arrives and stopped after a
+    pause, so the backchannel may stay connected while nobody talks. A pause is
+    TALK_IDLE_TIMEOUT seconds without audio above TALK_SILENCE_LEVEL, whether
+    packets keep arriving or not: some viewers send near-silence all the time.
     """
 
-    def __init__(self, api: Any, channel: int) -> None:
+    def __init__(
+        self, api: Any, channel: int, clock: Callable[[], float] = time.monotonic
+    ) -> None:
         """Initialize the relay for a Baichuan api and channel."""
         self._api = api
         self._channel = channel
+        self._clock = clock
         self.talking = False
         self._busy_logged = False
+        self._last_voice = 0.0
 
     async def feed(self, pcm: bytes) -> None:
         """Send PCM to the speaker, starting a talk session if needed."""
+        now = self._clock()
+        if pcm_level(pcm) >= TALK_SILENCE_LEVEL:
+            self._last_voice = now
+        elif not self.talking:
+            # Silence while nobody talks: keep the speaker off.
+            return
+        elif now - self._last_voice >= TALK_IDLE_TIMEOUT:
+            # Only silence for a while: free the speaker.
+            await self.stop()
+            return
         if not self.talking:
             try:
                 await self._api.start_talk(self._channel)
