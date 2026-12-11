@@ -44,5 +44,5 @@
   "requirements": [
     "reolink-aio @ git+https://github.com/daniel-men/reolink_aio@bd4b4b5d6b3c9a71217f1b579eea199229836662"
   ],
-  "version": "2026.12.1-doorbell.10"
+  "version": "2026.12.1-doorbell.11"
 }

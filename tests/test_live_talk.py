@@ -153,6 +153,30 @@ def test_short_pauses_keep_one_session() -> None:
     assert len(api.sessions) == 1
 
 
+def test_levels_are_recorded_for_tuning() -> None:
+    api = FakeTalkApi()
+    clock = FakeClock()
+    relay = TalkRelay(api, 0, clock)
+    quieter = struct.pack("<320h", *([20, -20] * 160))
+
+    async def run() -> None:
+        for now, pcm in ((0.0, QUIET), (0.02, quieter), (0.04, LOUD), (0.06, LOUD)):
+            clock.now = now
+            await relay.feed(pcm)
+
+    asyncio.run(run())
+    levels = relay.levels
+    assert levels.quiet == [40, 20]
+    assert levels.loud == [3000, 3000]
+    assert levels.starts == [3000]  # only the packet that started the session
+    summary = levels.summary()
+    assert f"threshold {live.TALK_SILENCE_LEVEL}" in summary
+    assert "below it (ignored): 2 packets, median 40, 95% 40, max 40" in summary
+    assert "above it: 2 packets, median 3000" in summary
+    assert "sessions started at: 3000" in summary
+    assert "above it: none" in live.TalkLevels().summary()
+
+
 # --- G.711 and RTP -------------------------------------------------------------
 
 
@@ -315,9 +339,10 @@ def test_rtsp_backchannel_plays_audio_on_speaker(monkeypatch: pytest.MonkeyPatch
 
 
 def test_rtsp_backchannel_ignores_viewer_without_microphone(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """A viewer that streams near-silence the whole time leaves the speaker off."""
+    caplog.set_level("INFO", logger=live.__name__)
     monkeypatch.setattr(live, "TALK_IDLE_TIMEOUT", 0.3)
     api = FakeTalkApi()
     server = _server(api)
@@ -348,6 +373,10 @@ def test_rtsp_backchannel_ignores_viewer_without_microphone(
     asyncio.run(run())
     assert api.sessions == []
     assert not api.active
+    [record] = [r for r in caplog.records if r.message.startswith("Talk audio levels")]
+    assert record.levelname == "INFO"
+    assert "below it (ignored): 50 packets" in record.message
+    assert "above it: none" in record.message
 
 
 def test_rtsp_backchannel_rejects_wrong_secret() -> None:

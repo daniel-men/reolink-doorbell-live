@@ -361,11 +361,14 @@ class LiveStreamView(HomeAssistantView):
 # Seconds without microphone audio that end the talk session on the camera, so
 # the speaker is free for other audio between pushes of the talk button.
 TALK_IDLE_TIMEOUT = 1.0
-# RMS level of 16 bit PCM below which incoming audio counts as silence. Viewers
-# without a microphone, such as the Alexa camera view on a Fire TV, keep sending
-# near-silent audio for as long as they watch; played on the speaker, it is
-# heard as static. About -44 dBFS: far below speech held near a microphone.
-TALK_SILENCE_LEVEL = 200
+# RMS level of 16 bit PCM below which incoming audio counts as silence. Some
+# viewers, such as the Alexa camera view on a Fire TV, keep sending background
+# noise for as long as they watch; played on the speaker, it is heard as static.
+# Speech into the Fire TV remote arrives quiet, so the level sits low: about
+# -50 dBFS. Each closed backchannel logs the levels it saw (INFO) to tune it.
+TALK_SILENCE_LEVEL = 100
+# Levels kept per backchannel connection for that log line (50 per second).
+TALK_LEVELS_KEPT = 30000
 # Marks the backchannel among the go2rtc producers of a stream.
 TALK_SOURCE_MARKER = "/reolink-talk/"
 # Sample rate of G.711 audio.
@@ -454,6 +457,49 @@ def rtp_payload(packet: bytes) -> tuple[int, bytes] | None:
     return packet[1] & 0x7F, packet[offset:end]
 
 
+class TalkLevels:
+    """Levels of the audio one backchannel connection received, to tune the gate."""
+
+    def __init__(self) -> None:
+        """Start empty."""
+        self.quiet: list[float] = []
+        self.loud: list[float] = []
+        self.starts: list[float] = []
+
+    def add(self, level: float, starts: bool) -> None:
+        """Count one packet; starts tells whether it would start a session."""
+        if level < TALK_SILENCE_LEVEL:
+            if len(self.quiet) < TALK_LEVELS_KEPT:
+                self.quiet.append(level)
+            return
+        if len(self.loud) < TALK_LEVELS_KEPT:
+            self.loud.append(level)
+        if starts and len(self.starts) < 100:
+            self.starts.append(level)
+
+    def summary(self) -> str:
+        """Describe the levels in one line, as RMS of 16 bit PCM."""
+
+        def spread(levels: list[float]) -> str:
+            if not levels:
+                return "none"
+            ordered = sorted(levels)
+
+            def pick(share: float) -> float:
+                return ordered[min(len(ordered) - 1, int(share * len(ordered)))]
+
+            return (
+                f"{len(ordered)} packets, median {pick(0.5):.0f},"
+                f" 95% {pick(0.95):.0f}, max {ordered[-1]:.0f}"
+            )
+
+        starts = ", ".join(f"{level:.0f}" for level in self.starts[:20]) or "none"
+        return (
+            f"threshold {TALK_SILENCE_LEVEL}; below it (ignored): {spread(self.quiet)};"
+            f" above it: {spread(self.loud)}; sessions started at: {starts}"
+        )
+
+
 class TalkRelay:
     """Play a stream of PCM audio on the camera speaker.
 
@@ -473,11 +519,14 @@ class TalkRelay:
         self.talking = False
         self._busy_logged = False
         self._last_voice = 0.0
+        self.levels = TalkLevels()
 
     async def feed(self, pcm: bytes) -> None:
         """Send PCM to the speaker, starting a talk session if needed."""
         now = self._clock()
-        if pcm_level(pcm) >= TALK_SILENCE_LEVEL:
+        level = pcm_level(pcm)
+        self.levels.add(level, starts=not self.talking)
+        if level >= TALK_SILENCE_LEVEL:
             self._last_voice = now
         elif not self.talking:
             # Silence while nobody talks: keep the speaker off.
@@ -564,6 +613,7 @@ class TalkRtspServer:
     ) -> None:
         """Serve one go2rtc connection."""
         _LOGGER.debug("Talk backchannel connected")
+        self._relay.levels = TalkLevels()
         try:
             while True:
                 try:
@@ -589,6 +639,8 @@ class TalkRtspServer:
             await self._relay.stop()
             writer.close()
             _LOGGER.debug("Talk backchannel closed")
+            if self._relay.levels.quiet or self._relay.levels.loud:
+                _LOGGER.info("Talk audio levels: %s", self._relay.levels.summary())
 
     async def _audio(self, packet: bytes) -> None:
         """Play one RTP packet."""
