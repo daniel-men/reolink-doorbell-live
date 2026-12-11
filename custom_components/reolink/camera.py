@@ -1,11 +1,12 @@
 """Component providing support for Reolink IP cameras."""
 
+import asyncio
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 import logging
 import secrets
-from typing import override
+from typing import Any, override
 
 from reolink_aio.api import Host
 
@@ -18,6 +19,7 @@ from homeassistant.components.camera import (
 from homeassistant.components.camera.webrtc import WebRTCSendMessage
 from homeassistant.components.ffmpeg import get_ffmpeg_manager
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.network import NoURLAvailableError, get_url
 from homeassistant.util import dt as dt_util
@@ -36,6 +38,11 @@ from .util import ReolinkConfigEntry, ReolinkData, raise_translated_error
 # Default stream of the live camera. The sub stream keeps the battery use low.
 LIVE_STREAM = "sub"
 LIVE_ENTITY_DESCRIPTION = ReolinkChannelEntityDescription(key="live")
+# Seconds the go2rtc stream is kept running after a ring. A viewer that opens
+# the stream because of the ring, such as the Alexa camera view on a Fire TV,
+# then finds the doorbell already streaming: Alexa gives a camera only 5 s to
+# answer, and waking the doorbell alone can take that long.
+PREWARM_SECONDS = 30
 
 _LOGGER = logging.getLogger(__name__)
 PARALLEL_UPDATES = 0
@@ -278,17 +285,93 @@ class ReolinkLiveCamera(ReolinkChannelCoordinatorEntity, Camera):
         # WebRTC and then skips the go2rtc provider. The override below only
         # prepares the go2rtc stream and hands the offer to the provider.
         self._supports_native_async_webrtc = False
+        # Stream pre-start on a ring, see _async_prewarm
+        self._visitor = False
+        self._prewarm_identifier: str | None = None
+        self._prewarm_end: asyncio.TimerHandle | None = None
+        self._prewarm_task: asyncio.Task[None] | None = None
 
     async def async_added_to_hass(self) -> None:
         """Register the camera so the stream view can check its access token."""
         await super().async_added_to_hass()
         get_live_cameras(self.hass)[(self.coordinator.config_entry.entry_id, self._channel)] = self
+        for signal in (
+            f"{self._host.unique_id}_{self._channel}",
+            f"{self._host.unique_id}_all",
+        ):
+            self.async_on_remove(
+                async_dispatcher_connect(self.hass, signal, self._async_handle_event)
+            )
 
     async def async_will_remove_from_hass(self) -> None:
         """Unregister the camera."""
         get_live_cameras(self.hass).pop((self.coordinator.config_entry.entry_id, self._channel), None)
+        if self._prewarm_end is not None:
+            self._prewarm_end.cancel()
+            self._prewarm_end = None
+        await self._async_end_prewarm()
         await self._talk_server.stop()
         await super().async_will_remove_from_hass()
+
+    async def _async_handle_event(self, event: str) -> None:
+        """Start the stream when the doorbell rings."""
+        visitor = bool(self._host.api.visitor_detected(self._channel))
+        if visitor and not self._visitor:
+            if self._prewarm_task is None or self._prewarm_task.done():
+                self._prewarm_task = asyncio.get_running_loop().create_task(
+                    self._async_prewarm()
+                )
+        self._visitor = visitor
+
+    def _go2rtc_rest_client(self) -> Any:
+        """Return the REST client of the go2rtc provider, None without go2rtc."""
+        return getattr(self._webrtc_provider, "_rest_client", None)
+
+    async def _async_prewarm(self) -> None:
+        """Keep the go2rtc stream running for PREWARM_SECONDS after a ring.
+
+        go2rtc preload keeps a stream connected without a viewer. A stream the
+        user preloads in the camera settings is left alone.
+        """
+        try:
+            rest_client = self._go2rtc_rest_client()
+            if rest_client is None:
+                return
+            # Imported here: the go2rtc integration is only needed for this.
+            from homeassistant.components.go2rtc.util import (  # noqa: PLC0415
+                get_camera_identifier,
+            )
+
+            identifier = get_camera_identifier(self)
+            if self._prewarm_identifier is None:
+                if identifier in await rest_client.preload.list():
+                    return
+                # Preload needs the stream to exist in go2rtc.
+                await self._async_add_talk_backchannel()
+                await rest_client.preload.enable(identifier)
+                self._prewarm_identifier = identifier
+                _LOGGER.info("Doorbell rang: started the live stream of channel %s", self._channel)
+            if self._prewarm_end is not None:
+                self._prewarm_end.cancel()
+            self._prewarm_end = asyncio.get_running_loop().call_later(
+                PREWARM_SECONDS,
+                lambda: self.hass.async_create_task(self._async_end_prewarm()),
+            )
+        except Exception:
+            # Viewers still start the stream themselves, only slower.
+            _LOGGER.exception("Could not start the live stream of channel %s", self._channel)
+
+    async def _async_end_prewarm(self) -> None:
+        """Stop keeping the stream running; viewers that watch keep it going."""
+        self._prewarm_end = None
+        if (identifier := self._prewarm_identifier) is None:
+            return
+        self._prewarm_identifier = None
+        try:
+            if (rest_client := self._go2rtc_rest_client()) is not None:
+                await rest_client.preload.disable(identifier)
+        except Exception:
+            _LOGGER.exception("Could not end the pre-started stream of channel %s", self._channel)
 
     def _local_url(self, path: str) -> str | None:
         """Return a local URL of a view, authenticated by the stream secret."""
